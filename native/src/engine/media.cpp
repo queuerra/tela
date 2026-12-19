@@ -1,4 +1,5 @@
 #include "engine/media.h"
+#include "engine/media_pipe.h"
 
 #include "core/os.h"
 #include "core/parse.h"
@@ -36,6 +37,7 @@ using Args = std::vector<std::string>;
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("media: " + what); }
 
 const char* tool_env_var(std::string_view name) noexcept {
+  if (name == "gpg") return "TELA_GPG";
   if (name == "ffmpeg") return "TELA_FFMPEG";
   if (name == "ffprobe") return "TELA_FFPROBE";
   return nullptr;
@@ -510,8 +512,8 @@ std::uint32_t read_be32(const std::uint8_t* p) noexcept {
   return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
 }
 
-void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path,
-                    std::string_view png_text_json = {}) {
+std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height,
+                                     std::string_view png_text_json) {
   const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
   const int hw = std::max(1, int(std::thread::hardware_concurrency()));
   const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
@@ -578,10 +580,7 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   static constexpr std::uint8_t k_iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
   png.insert(png.end(), k_iend, k_iend + 12);
 
-  std::FILE* fp = os::open_file_write(path);
-  const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
-  const bool closed = fp == nullptr || std::fclose(fp) == 0;
-  if (!ok || !closed) fail("cannot write " + path.string());
+  return png;
 }
 
 constexpr std::array<std::string_view, 10> k_x264_presets = {
@@ -663,12 +662,27 @@ void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::
     args.insert(args.end(), {"-crf", std::to_string(encode.crf)});
   }
   args.insert(args.end(), {"-pix_fmt", encode.pix_fmt, "-colorspace", "bt709", "-color_primaries", "bt709",
-                           "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"});
+                           "-color_trc", "bt709", "-color_range", "tv"});
 }
 
 }
+
+namespace {
+thread_local PrivateRender* private_render = nullptr;
+}
+
+PrivateRender::PrivateRender() {
+  if (private_render) fail("nested private render");
+  private_render = this;
+}
+PrivateRender::~PrivateRender() { private_render = nullptr; }
+bool PrivateRender::active() noexcept { return private_render != nullptr; }
 
 void check_file(const fs::path& file, const char* what) {
+  if (private_render && file == PrivateRender::previous_frame) {
+    if (!private_render->previous.rgb) fail("missing previous shot frame");
+    return;
+  }
   if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
 }
 
@@ -721,6 +735,11 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
 }
 
 Picture read_picture(const fs::path& image) {
+  if (private_render && image == PrivateRender::previous_frame) {
+    check_file(image, "previous frame");
+    const auto& p = private_render->previous;
+    return {{p.rgb, p.rgb + std::size_t(p.width) * p.height * 3}, p.width, p.height};
+  }
   Picture picture;
   std::tie(picture.width, picture.height) = probe_size(image);
   int count = 0;
@@ -777,6 +796,61 @@ std::string default_video_preset() {
   return parse::ascii_lower(os::env_var("TELA_VIDEO_PRESET"));
 }
 
+std::vector<std::uint8_t> encode_media(std::span<const tela_outputs> clips, const fs::path& media,
+                                       const VideoEncodeOptions& encode, double fps, std::string_view metadata,
+                                       const fs::path& remux_video) {
+  if (clips.empty()) fail("no media to encode");
+  const auto& out = clips.front();
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(media.extension()));
+  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp") {
+    if (clips.size() != 1 || out.frame_count != 1) fail("expected one image");
+    return encode_image(out, media, metadata);
+  }
+  if (ext.empty()) fail("missing media extension");
+  std::string format = ext.substr(1);
+  if (format == "m4a" || format == "m4v") format = "mp4";
+  if (format == "mkv") format = "matroska";
+  if (format == "aac") format = "adts";
+  const bool sound_only = format == "wav" || format == "flac" || format == "mp3" || format == "adts" ||
+                          format == "ogg" || ext == ".m4a";
+  if (!sound_only && format != "mp4" && format != "mov" && format != "matroska" && format != "webm")
+    fail("unsupported encrypted output format " + ext);
+  const std::string ffmpeg = require_media_tool("ffmpeg", "encoding encrypted media");
+  validate_video_encode(encode);
+  auto run = [&](std::string_view codec) {
+    Args args{ffmpeg, "-nostdin", "-v", "error"};
+    if (out.frames) {
+      if (sound_only) fail("cannot encode frames as audio");
+      args.insert(args.end(), {"-f", "matroska", "-i", "pipe:0"});
+      if (out.audio_samples > 0) args.insert(args.end(), {"-c:a", "aac", "-b:a", "192k"});
+      append_video_codec_args(args, encode, codec);
+    } else {
+      if (clips.size() != 1 || !out.audio || out.audio_samples <= 0 || out.audio_rate <= 0) fail("missing audio");
+      if (!sound_only) {
+        check_file(remux_video, "dub source video");
+        args.insert(args.end(), {"-i", parse::utf8_from_path(remux_video)});
+      }
+      args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i", "pipe:0"});
+      if (!sound_only)
+        args.insert(args.end(), {"-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a",
+                                 format == "webm" ? "libopus" : "aac", "-b:a", "192k"});
+    }
+    if (format == "mp4" || format == "mov")
+      args.insert(args.end(), {"-movflags", "+frag_keyframe+delay_moov+default_base_moof"});
+    if (!metadata.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata)});
+    args.insert(args.end(), {"-f", format, "pipe:1"});
+    os::Process proc(args, true, true);
+    if (!out.frames) return proc.communicate(out.audio, std::size_t(out.audio_samples) * 2 * sizeof(float));
+    return proc.communicate([&](const os::Process& p) { pipe_clips(p, clips, fps); });
+  };
+  if (encode.codec != "auto") return run(encode.codec);
+  if (out.frames && ffmpeg_has_encoder(ffmpeg, "h264_nvenc")) {
+    try { return run("h264_nvenc"); }
+    catch (const std::runtime_error&) { perf::state().note("nvenc_fallback", "h264_nvenc_failed"); }
+  }
+  return run("libx264");
+}
+
 void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps,
                 std::string_view metadata_comment) {
   validate_video_encode(encode);
@@ -808,6 +882,7 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
   auto run_with = [&](std::string_view resolved_codec) {
     Args args = base_args;
     append_video_codec_args(args, encode, resolved_codec);
+    args.insert(args.end(), {"-movflags", "+faststart"});
     if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
     args.push_back(mp4.string());
     return os::run_subprocess_stdin(args, out.frames, raw_bytes);
@@ -902,14 +977,12 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
   clean_out.active = false;
 }
 
-void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json, int compression) {
+std::vector<std::uint8_t> encode_image(const tela_outputs& out, const fs::path& image,
+                                       std::string_view metadata_json, int compression) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
   const std::string ext = parse::ascii_lower(image.extension().string());
-  if (ext == ".png") {
-    write_png_fast(out.frames, out.width, out.height, image, metadata_json);
-    return;
-  }
+  if (ext == ".png") return encode_png(out.frames, out.width, out.height, metadata_json);
   if (ext != ".jpg" && ext != ".jpeg" && ext != ".webp")
     fail("unsupported image extension '" + ext + "' (wanted .png, .jpg, .jpeg, or .webp)");
   Args args = {require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(image)), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -926,10 +999,20 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
     args.insert(args.end(), {"-c:v", "libwebp", "-quality", std::to_string(webp_q)});
   }
   if (!metadata_json.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_json)});
-  args.push_back(image.string());
+  if (ext != ".webp") args.insert(args.end(), {"-c:v", "mjpeg"});
+  args.insert(args.end(), {"-f", "image2pipe", "pipe:1"});
+  os::Process proc(args, true, true);
+  auto bytes = proc.communicate(out.frames, std::size_t(out.width) * out.height * 3);
+  if (bytes.empty()) fail("ffmpeg returned no image");
+  return bytes;
+}
 
-  const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.width) * out.height * 3);
-  if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
+void write_image(const tela_outputs& out, const fs::path& path, std::string_view metadata_json, int compression) {
+  const auto bytes = encode_image(out, path, metadata_json, compression);
+  std::FILE* fp = os::open_file_write(path);
+  const bool ok = fp != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size();
+  const bool closed = fp == nullptr || std::fclose(fp) == 0;
+  if (!ok || !closed) fail("cannot write " + path.string());
 }
 
 void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode,
@@ -1059,7 +1142,12 @@ bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
     rgb[i * 3 + 1] = v;
     rgb[i * 3 + 2] = v;
   }
-  write_png_fast(rgb.data(), w, h, dst);
+  tela_outputs mask{};
+  mask.frames = rgb.data();
+  mask.width = w;
+  mask.height = h;
+  mask.frame_count = 1;
+  write_image(mask, dst);
   return true;
 }
 

@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "encrypted_output.h"
 #include "core/fetch.h"
 #include "core/log.h"
 #include "core/safetensors.h"
@@ -32,6 +33,7 @@ struct RenderCli {
   RefBundle refs;
   std::vector<fs::path> batch_guides;
   fs::path output;
+  std::optional<EncryptedOutput> recipient;
   std::string request, name, shots, from;
   bool has_prompt = false;
   bool has_name = false;
@@ -90,7 +92,37 @@ bool is_decode_disabled(std::span<const std::string> opts) {
   return !v.empty() && is_inactive_latent_only_val(v);
 }
 
-void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+fs::path media_path(fs::path dst) {
+  if (dst.extension() == ".gpg") dst.replace_extension();
+  return dst;
+}
+
+void save_sidecar(const RenderCli& cli, const fs::path& dst, const RenderSpec& spec) {
+  if (cli.metadata != MetadataMode::sidecar) return;
+  if (!cli.recipient) return write_metadata_sidecar(dst, spec);
+  const std::string json = spec_to_json(spec).dump(2) + "\n";
+  cli.recipient->write(metadata_sidecar_path(media_path(dst)).concat(".gpg"),
+                       {reinterpret_cast<const std::uint8_t*>(json.data()), json.size()});
+}
+
+void save_tensors(const RenderCli& cli, const fs::path& dst,
+                  std::span<const std::pair<std::string, TensorView>> tensors,
+                  std::span<const std::pair<std::string, std::string>> meta) {
+  if (cli.recipient) cli.recipient->write(dst, encode_safetensors(tensors, meta));
+  else write_safetensors(dst, tensors, meta);
+}
+
+void save_media(const RenderCli& cli, const fs::path& dst, std::span<const tela_outputs> clips, double fps,
+                std::string_view metadata, const fs::path& remux_src = {}) {
+  if (cli.recipient) {
+    const fs::path media = media_path(dst);
+    cli.recipient->write(dst, engine::encode_media(clips, media, cli.spec.video_encode, fps, metadata, remux_src));
+  } else {
+    write_output_media(clips.front(), dst, cli.spec.video_encode, fps, metadata, remux_src);
+  }
+}
+
+void write_latent_output(const RenderCli& cli, const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
                          const fs::path& dst, std::string_view metadata_json = {}) {
   if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
       spec.latent_w <= 0)
@@ -113,7 +145,7 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
   std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
   if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
   if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
-  write_safetensors(dst, tensors, meta);
+  save_tensors(cli, dst, tensors, meta);
 }
 
 RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& meta, const tela_engine* eng,
@@ -223,6 +255,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.add(val);
+    } else if (norm == "pubkey") {
+      if (cli.recipient) usage("--pubkey may only be specified once");
+      cli.recipient.emplace(path_from_utf8(cur.need(key, eq)));
     } else if (norm == "shots") {
       cli.shots = cur.need(key, eq);
     } else if (norm == "prompt") {
@@ -319,6 +354,13 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.from.empty() && !cli.request.empty()) usage("--from cannot be combined with --request");
   if (!cli.from.empty() && !cli.shots.empty()) usage("--from cannot be combined with --shots");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
+  if (cli.recipient) {
+    if (has_option_key(cli.spec.options, "capture-hessians")) usage("--pubkey cannot be combined with --capture-hessians");
+    if (!cli.has_name) {
+      cli.name = "render_%counter%";
+      cli.has_name = true;
+    }
+  }
   if (cli.spec.seed == 0) cli.spec.seed = random_seed();
   return cli;
 }
@@ -496,6 +538,11 @@ void run_dry_run(const RenderCli& cli) {
       {"shots_count", shots.size()},
   };
 
+  if (cli.recipient) {
+    plan["encryption"] = "openpgp";
+    if (!cli.output.empty()) plan["output"] = parse::utf8_from_path(cli.output) + ".gpg";
+  }
+
   // #242: echo the parsed per-shot text so a dry run can prove that non-ASCII
   // prompts survived CLI parsing byte-for-byte. Before the path_from_utf8()
   // probe fix, hosts whose ANSI code page cannot represent the prompt bytes
@@ -597,7 +644,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   }
   std::unique_ptr<PreviewHud> clip_hud;
   HudRelay relay{nullptr, out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
-  if (is_preview_enabled(tela_preview_mode(engine.handle), 2)) {
+  if (!engine::PrivateRender::active() && is_preview_enabled(tela_preview_mode(engine.handle), 2)) {
     clip_hud = std::make_unique<PreviewHud>(name, preview_scale);
     clip_hud->set_engine(engine.handle);
     relay.hud = clip_hud.get();
@@ -620,7 +667,7 @@ void run_request(const RenderCli& cli) {
   const Safetensors request(parse::path_from_utf8(cli.request));
   const auto scalar = [&](const char* name) { return *reinterpret_cast<const std::int32_t*>(request.at(name).data); };
   std::unique_ptr<PreviewHud> open_hud;
-  if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
+  if (!cli.recipient && is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
     open_hud = std::make_unique<PreviewHud>(cli.output.filename().string(), cli.preview_scale);
   const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
@@ -640,8 +687,10 @@ void run_request(const RenderCli& cli) {
                           out.latent_floats * sizeof(float)};
   std::vector<std::pair<std::string, std::string>> meta;
   if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", spec_to_json(cli.spec).dump());
-  write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
-  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec);
+  fs::path dst = cli.output;
+  if (cli.recipient) dst += ".gpg";
+  save_tensors(cli, dst, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
+  save_sidecar(cli, dst, cli.spec);
 }
 
 void run_clips(const RenderCli& cli) {
@@ -686,9 +735,10 @@ void run_clips(const RenderCli& cli) {
   const double clip_target_fps = is_upscaler ? 0.0 : 24.0;
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
-  const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
+  const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled(),
+                                   cli.recipient.has_value()};
   const fs::path planned_out = output_name::preview(out_spec, output_name::Fields{.frames = est_frames});
-  if (output_needs_ffmpeg(planned_out))
+  if (output_needs_ffmpeg(media_path(planned_out)))
     engine::require_media_tool("ffmpeg", cli.output.empty()
                                              ? "output " + parse::utf8_from_path(planned_out.filename())
                                              : "-o " + parse::utf8_from_path(cli.output));
@@ -696,13 +746,14 @@ void run_clips(const RenderCli& cli) {
 
   auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
     output_name::Fields f;
-    f.prompt = cli.spec.prompt;
+    if (!cli.recipient) f.prompt = cli.spec.prompt;
     f.model = meta.model;
     f.quant = meta.quant;
     f.seed = cli.spec.seed;
     f.width = w;
     f.height = h;
     f.frames = frames;
+    if (cli.recipient) return f;
     if (!refmods.empty()) f.ref = asset_stem(refmods[0]);
     else if (!cli.refs.sheets.empty()) f.ref = cli.refs.sheets[0].path.stem().string();
     if (is_batch) f.guide = cli.batch_guides[idx].stem().string();
@@ -723,7 +774,7 @@ void run_clips(const RenderCli& cli) {
   if (is_latent_out && !has_option_key(engine_options, "decode")) engine_options.push_back("decode=off");
 
   std::unique_ptr<PreviewHud> open_hud;
-  if (is_preview_enabled(requested_preview_mode(engine_options), 2))
+  if (!cli.recipient && is_preview_enabled(requested_preview_mode(engine_options), 2))
     open_hud = std::make_unique<PreviewHud>(cli.output.empty() ? std::string("render") : cli.output.filename().string(),
                                             cli.preview_scale);
   const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
@@ -778,9 +829,9 @@ void run_clips(const RenderCli& cli) {
           is_batch ? &cli.batch_guides[i] : nullptr);
       const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
       if (is_latent_out) {
-        write_latent_output(engine.handle, out, out_meta, dst, embed_json);
+        write_latent_output(cli, engine.handle, out, out_meta, dst, embed_json);
         reserved->commit();
-        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+        save_sidecar(cli, dst, resolved);
       } else {
         if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
@@ -788,17 +839,16 @@ void run_clips(const RenderCli& cli) {
         const fs::path remux_src = dub_source_video(cli.spec.options);
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
-          const engine::VideoEncodeOptions encode = cli.spec.video_encode;
-          const MetadataMode meta_mode = cli.metadata;
-          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, remux_src, meta_mode, resolved] {
-            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json, remux_src);
+          pending_write = std::async(std::launch::async, [&cli, owned, reserved, fps, embed_json, remux_src, resolved] {
+            const auto view = owned->view();
+            save_media(cli, reserved->path(), {&view, 1}, fps, embed_json, remux_src);
             reserved->commit();
-            if (meta_mode == MetadataMode::sidecar) write_metadata_sidecar(reserved->path(), resolved);
+            save_sidecar(cli, reserved->path(), resolved);
           });
         } else {
-          write_output_media(out, dst, cli.spec.video_encode, fps, embed_json, remux_src);
+          save_media(cli, dst, {&out, 1}, fps, embed_json, remux_src);
           reserved->commit();
-          if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+          save_sidecar(cli, dst, resolved);
         }
       }
       if (!had_preview) {
@@ -821,7 +871,7 @@ void run_clips(const RenderCli& cli) {
   }
 }
 
-void run_shots(const RenderCli& cli) {
+void run_shots(const RenderCli& cli, engine::PrivateRender* privacy) {
   if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
   if (is_latent_output_ext(cli.output))
@@ -873,10 +923,11 @@ void run_shots(const RenderCli& cli) {
   validate_shot_media_upfront(shots);
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
-  const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};
+  const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled(),
+                                   cli.recipient.has_value()};
 
   std::unique_ptr<PreviewHud> open_hud;
-  if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
+  if (!cli.recipient && is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
     open_hud = std::make_unique<PreviewHud>("storyboard", cli.preview_scale);
   const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
@@ -886,14 +937,16 @@ void run_shots(const RenderCli& cli) {
   const double shot_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
   const int cli_default_frames = resolve_frames_for_fps(cli.spec, shot_fps);
 
-  const fs::path tmp_dir = fs::temp_directory_path() /
+  const fs::path tmp_dir = privacy ? fs::path{} : fs::temp_directory_path() /
                            ("tela-shots-" + std::to_string(os::process_id()) + "-" + std::to_string(random_seed()));
-  fs::create_directories(tmp_dir);
+  if (!privacy) fs::create_directories(tmp_dir);
   struct DirCleanup {
     fs::path dir;
-    ~DirCleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    ~DirCleanup() { std::error_code ec; if (!dir.empty()) fs::remove_all(dir, ec); }
   } cleanup{tmp_dir};
 
+  double private_fps = 0;
+  std::vector<OwnedOutput> private_clips;
   std::vector<fs::path> shot_mp4s;
   shot_mp4s.reserve(shots.size());
   fs::path prev_last_frame;
@@ -924,18 +977,29 @@ void run_shots(const RenderCli& cli) {
     final_h = out.height;
     total_frames += out.frame_count;
 
-    const fs::path shot_mp4 = tmp_dir / (label + ".mp4");
     tela_output_spec out_spec_v{};
     tela_get_output_spec(engine.handle, &out_spec_v);
-    engine::write_clip(out, shot_mp4, cli.spec.video_encode, out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
-    shot_mp4s.push_back(shot_mp4);
+    const double fps = out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps;
+    if (privacy) {
+      if (private_fps && private_fps != fps) throw std::runtime_error("--shots: frame rates must match with --pubkey");
+      private_fps = fps;
+      if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0) throw std::runtime_error("--shots: missing video frames");
+      private_clips.push_back(copy_output(out));
+      const auto& rgb = private_clips.back().frames;
+      privacy->previous = {rgb.data() + rgb.size() - std::size_t(out.width) * out.height * 3, out.width, out.height, 0.0};
+      prev_last_frame = engine::PrivateRender::previous_frame;
+    } else {
+      const fs::path shot_mp4 = tmp_dir / (label + ".mp4");
+      engine::write_clip(out, shot_mp4, cli.spec.video_encode, fps);
+      shot_mp4s.push_back(shot_mp4);
 
-    if (out.frames && out.frame_count > 0) {
-      prev_last_frame = tmp_dir / (label + "_last.png");
-      tela_outputs last_view = out;
-      last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
-      last_view.frame_count = 1;
-      engine::write_image(last_view, prev_last_frame);
+      if (out.frames && out.frame_count > 0) {
+        prev_last_frame = tmp_dir / (label + "_last.png");
+        tela_outputs last_view = out;
+        last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
+        last_view.frame_count = 1;
+        engine::write_image(last_view, prev_last_frame);
+      }
     }
     log("shot", std::string("i=") + std::to_string(i + 1) + "/" + std::to_string(shots.size()) +
                     " frames=" + std::to_string(out.frame_count) + " encode_ms=" + std::to_string(out.encode_ms) +
@@ -943,7 +1007,7 @@ void run_shots(const RenderCli& cli) {
   }
 
   output_name::Fields fields;
-  fields.prompt = shots[0].spec.prompt;
+  if (!privacy) fields.prompt = shots[0].spec.prompt;
   fields.model = meta.model;
   fields.quant = meta.quant;
   fields.seed = cli.spec.seed;
@@ -954,9 +1018,15 @@ void run_shots(const RenderCli& cli) {
   RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, final_w, final_h, total_frames);
   if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
   const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
-  engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
+  if (privacy) {
+    std::vector<tela_outputs> views;
+    for (const auto& clip : private_clips) views.push_back(clip.view());
+    save_media(cli, reserved.path(), views, private_fps, embed_json);
+  } else {
+    engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
+  }
   reserved.commit();
-  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
+  save_sidecar(cli, reserved.path(), resolved);
   log("saved", reserved.path().string());
 }
 
@@ -974,8 +1044,10 @@ int run(const std::vector<std::string>& args) {
     run_dry_run(cli);
     return 0;
   }
+  std::optional<engine::PrivateRender> privacy;
+  if (cli.recipient) privacy.emplace();
   if (!cli.request.empty()) run_request(cli);
-  else if (!cli.shots.empty()) run_shots(cli);
+  else if (!cli.shots.empty()) run_shots(cli, privacy ? &*privacy : nullptr);
   else run_clips(cli);
   return 0;
 }

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -262,6 +263,33 @@ void Process::close_stdin() noexcept {
 #else
   if (in_ >= 0) ::close(in_), in_ = -1;
 #endif
+}
+
+std::vector<std::uint8_t> Process::communicate(const std::function<void(const Process&)>& feed) {
+  auto input = std::async(std::launch::async, [this, &feed] {
+    try {
+      feed(*this);
+    } catch (...) {
+      close_stdin();
+      throw;
+    }
+    close_stdin();
+  });
+  std::vector<std::uint8_t> result;
+  try {
+    result = read_all();
+  } catch (...) {
+#ifdef _WIN32
+    TerminateProcess(static_cast<HANDLE>(process_), 1);
+#else
+    if (pid_ > 0) ::kill(static_cast<pid_t>(pid_), SIGKILL);
+#endif
+    throw;
+  }
+  input.get();
+  if (const int rc = finish(); rc != 0)
+    throw std::runtime_error(name_ + " failed (status " + std::to_string(rc) + ")");
+  return result;
 }
 
 std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {

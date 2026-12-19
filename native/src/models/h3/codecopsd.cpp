@@ -88,6 +88,7 @@ struct TempFile {
 };
 
 fs::path make_temp_mp4() {
+  if (PrivateRender::active()) throw std::runtime_error("--pubkey cannot use --ref-tokens codec: requires a temporary MP4");
   static std::atomic<std::uint64_t> counter{0};
   std::error_code ec;
   const std::string tmp = os::env_var("TMPDIR");

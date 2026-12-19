@@ -399,6 +399,10 @@ tela_engine* open(const char* const* options, int count, tela_progress_fn fn, vo
 void set(tela_engine& e, const char* const* options, int count) {
   ScopeGuard sync_status([&] { publish_residency_status(e); });
   Options next = parse_c_options(options, count, e.options, true);
+  if (PrivateRender::active()) {
+    next.is_cache = false;
+    if (!next.capture_hessians.empty()) throw std::runtime_error("--pubkey cannot be combined with --capture-hessians");
+  }
   if (!next.preset.empty() &&
       (!e.is_ready || next.preset != e.options.preset || next.is_auto_preset != e.options.is_auto_preset))
     log("model", "preset=" + parse::utf8_from_path(next.preset) + (next.is_auto_preset ? " (auto)" : ""));
@@ -590,7 +594,7 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
     base = {};
 
     const std::size_t avail_host = os::host_mem_info().effective_available_bytes();
-    if (!xfer.frames.empty() && avail_host > 0 && xfer.frames.size() > avail_host / 4) {
+    if (!PrivateRender::active() && !xfer.frames.empty() && avail_host > 0 && xfer.frames.size() > avail_host / 4) {
       const fs::path spill_root =
           e.options.has_explicit_spill_dir ? e.options.spill_dir : parse::default_spill_dir();
       xfer.spill_session = SpillSession::open(spill_root, xfer.frames.size() + (std::size_t(64) << 20));

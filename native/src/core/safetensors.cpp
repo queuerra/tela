@@ -414,8 +414,31 @@ void Safetensors::drop_pages(std::size_t trim_min_bytes) const noexcept {
   os::trim_working_set(trim_min_bytes);
 }
 
-void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
-                       std::span<const std::pair<std::string, std::string>> metadata) {
+namespace {
+
+std::string tensor_header(std::span<const TensorSpec> specs,
+                          std::span<const std::pair<std::string, std::string>> metadata,
+                          std::uint64_t& expected_bytes) {
+  nlohmann::ordered_json header = nlohmann::ordered_json::object();
+  if (!metadata.empty()) {
+    nlohmann::ordered_json meta = nlohmann::ordered_json::object();
+    for (const auto& [k, v] : metadata) meta[k] = v;
+    header["__metadata__"] = std::move(meta);
+  }
+  std::uint64_t off = 0;
+  for (const TensorSpec& s : specs) {
+    header[s.name] = {{"dtype", s.dtype}, {"shape", s.shape}, {"data_offsets", {off, off + s.bytes}}};
+    off += s.bytes;
+  }
+  expected_bytes = off;
+  std::string text = header.dump();
+  text.resize((text.size() + 7) / 8 * 8, ' ');
+  return text;
+}
+
+template <class Emit>
+void serialize_tensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
+                       Emit emit) {
   std::vector<const std::pair<std::string, TensorView>*> order;
   order.reserve(tensors.size());
   for (const auto& tensor : tensors) order.push_back(&tensor);
@@ -432,9 +455,37 @@ void write_safetensors(const std::filesystem::path& file, std::span<const std::p
     specs.push_back({name, info(view.dtype).name, view.shape, view.bytes});
   }
 
-  SafetensorsStreamWriter writer(file, specs, metadata);
-  for (const auto* tensor : order) writer.write_host(tensor->second.data, tensor->second.bytes);
-  writer.finish();
+  emit(specs, order);
+}
+
+}
+
+void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
+                       std::span<const std::pair<std::string, std::string>> metadata) {
+  serialize_tensors(file, tensors, [&](const auto& specs, const auto& order) {
+    SafetensorsStreamWriter writer(file, specs, metadata);
+    for (const auto* tensor : order) writer.write_host(tensor->second.data, tensor->second.bytes);
+    writer.finish();
+  });
+}
+
+std::vector<std::uint8_t> encode_safetensors(std::span<const std::pair<std::string, TensorView>> tensors,
+                                             std::span<const std::pair<std::string, std::string>> metadata) {
+  std::vector<std::uint8_t> bytes;
+  serialize_tensors("memory", tensors, [&](const auto& specs, const auto& order) {
+    std::uint64_t size = 0;
+    const std::string header = tensor_header(specs, metadata, size);
+    const std::uint64_t len = header.size();
+    bytes.reserve(sizeof(len) + len + size);
+    auto append = [&](const void* ptr, std::size_t count) {
+      const auto* p = static_cast<const std::uint8_t*>(ptr);
+      if (count) bytes.insert(bytes.end(), p, p + count);
+    };
+    append(&len, sizeof(len));
+    append(header.data(), header.size());
+    for (const auto* t : order) append(t->second.data, t->second.bytes);
+  });
+  return bytes;
 }
 
 namespace {
@@ -452,20 +503,7 @@ SafetensorsStreamWriter::SafetensorsStreamWriter(const std::filesystem::path& fi
   tmp_path_ = final_path_;
   tmp_path_ += ".tmp." + std::to_string(os::process_id()) + "." + std::to_string(seq);
 
-  nlohmann::ordered_json header = nlohmann::ordered_json::object();
-  if (!metadata.empty()) {
-    nlohmann::ordered_json meta = nlohmann::ordered_json::object();
-    for (const auto& [k, v] : metadata) meta[k] = v;
-    header["__metadata__"] = std::move(meta);
-  }
-  std::uint64_t off = 0;
-  for (const TensorSpec& s : specs) {
-    header[s.name] = {{"dtype", s.dtype}, {"shape", s.shape}, {"data_offsets", {off, off + s.bytes}}};
-    off += s.bytes;
-  }
-  expected_bytes_ = off;
-  std::string text = header.dump();
-  text.resize((text.size() + 7) / 8 * 8, ' ');
+  const auto text = tensor_header(specs, metadata, expected_bytes_);
 
   try {
     fp_ = os::open_file_write(tmp_path_);

@@ -298,6 +298,7 @@ add_library(tela_engine_util STATIC
   src/engine/options.cpp
   src/engine/banner.cpp
   src/engine/media.cpp
+  src/engine/media_pipe.cpp
   src/engine/inpaint.cpp
 )
 target_link_libraries(tela_engine_util PUBLIC tela_common)
@@ -562,6 +563,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 add_library(tela_cli_support STATIC
+  apps/tela/encrypted_output.cpp
   apps/tela/render_spec.cpp
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
@@ -708,6 +710,7 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp tela_engine)
   tela_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp tela_engine)
   tela_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp tela_cli_support)
+  tela_add_test(cpu encrypted_output tests/cpu/encrypted_output.cpp tela_cli_support)
   tela_add_test(cpu engine_media tests/cpu/engine_media.cpp tela_engine_util)
   tela_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp tela_engine)
   tela_add_test(cpu sampler_oracle tests/cpu/sampler_oracle.cpp tela_h3_dit tela_engine)

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -111,6 +112,10 @@ class Process {
 
   void write_all(const void* data, std::size_t bytes) const;
   void close_stdin() noexcept;
+  std::vector<std::uint8_t> communicate(const std::function<void(const Process&)>& feed);
+  std::vector<std::uint8_t> communicate(const void* data, std::size_t bytes) {
+    return communicate([&](const Process& p) { p.write_all(data, bytes); });
+  }
   std::vector<std::uint8_t> read_all(int timeout_ms = 0) const;
   int finish(int timeout_ms = 0, const std::atomic<bool>* cancel = nullptr);
 

@@ -126,6 +126,8 @@ void queue_or_convert(const Safetensors& file, std::string_view name, std::initi
   queue_or_convert(file, name, std::span<const std::int64_t>(shape.begin(), shape.size()), dst, batch);
 }
 
+std::vector<std::uint8_t> encode_safetensors(std::span<const std::pair<std::string, TensorView>> tensors,
+                                             std::span<const std::pair<std::string, std::string>> metadata = {});
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
                        std::span<const std::pair<std::string, std::string>> metadata = {});
 

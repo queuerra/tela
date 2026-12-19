@@ -54,6 +54,7 @@ struct Spec {
   fs::path default_dir_override;
   bool is_batch = false;
   bool overwrite = false;
+  bool encrypted = false;
 };
 
 class ReservedPath {
@@ -375,7 +376,7 @@ inline ExpandedPattern expand_in(const fs::path& base_dir, std::string_view tmpl
   return pat;
 }
 
-inline ExpandedPattern plan_pattern(const Spec& spec, const Fields& f) {
+inline ExpandedPattern media_pattern(const Spec& spec, const Fields& f) {
   const fs::path def_dir = spec.default_dir_override.empty() ? default_dir() : spec.default_dir_override;
   const std::string eff_tmpl = spec.name_template.empty() ? default_template() : spec.name_template;
   if (spec.output.empty()) return expand_in(def_dir, eff_tmpl, f);
@@ -402,6 +403,15 @@ inline ExpandedPattern plan_pattern(const Spec& spec, const Fields& f) {
   }
   return {spec.output.parent_path(), parse::utf8_from_path(spec.output.filename()),
           parse::utf8_from_path(spec.output.extension()), k_default_counter_width, false};
+}
+
+inline ExpandedPattern plan_pattern(const Spec& spec, const Fields& f) {
+  ExpandedPattern pat = media_pattern(spec, f);
+  if (spec.encrypted) {
+    pat.ext += ".gpg";
+    pat.file_pattern += ".gpg";
+  }
+  return pat;
 }
 
 inline std::string format_counter(std::uint64_t n, int width) {

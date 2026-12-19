@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -208,6 +209,11 @@ void test_safetensors_errors() {
       {"wide", {Dtype::f64, {2}, reinterpret_cast<const std::byte*>(f64_vals), sizeof(f64_vals)}},
   };
   write_safetensors(synth, tensors);
+  {
+    std::ifstream in(synth, std::ios::binary);
+    const std::vector<std::uint8_t> expected(std::istreambuf_iterator<char>(in), {});
+    check::require(encode_safetensors(tensors) == expected, "in-memory tensor export differs from file");
+  }
   {
     Safetensors back(synth);
     check::require(back.names().size() == tensors.size(), "synthetic roundtrip keeps every tensor");

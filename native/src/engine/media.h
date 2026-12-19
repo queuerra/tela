@@ -47,6 +47,17 @@ struct Picture {
   int height = 0;
 };
 
+class PrivateRender {
+ public:
+  PrivateRender();
+  ~PrivateRender();
+  PrivateRender(const PrivateRender&) = delete;
+  PrivateRender& operator=(const PrivateRender&) = delete;
+  static bool active() noexcept;
+  static constexpr const char* previous_frame = "tela:previous-frame";
+  tela_picture previous{};
+};
+
 // Short-edge cap as an equivalent pixel area, so the C ABI keeps one size field.
 inline double ref_short_edge_megapixels(int width, int height, int short_edge) {
   const double scale = std::min(1.0, double(short_edge) / double(std::min(width, height)));
@@ -86,11 +97,16 @@ ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, in
 ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
                                   double target_fps = 24.0);
 
+std::vector<std::uint8_t> encode_media(std::span<const tela_outputs> clips, const std::filesystem::path& media,
+                                       const VideoEncodeOptions& encode, double fps, std::string_view metadata,
+                                       const std::filesystem::path& remux_video = {});
 void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0,
                 std::string_view metadata_comment = {});
 void remux_video_with_audio(const std::filesystem::path& src_video, const float* pcm, int samples, int rate,
                             const std::filesystem::path& out_path, std::string_view metadata_comment = {});
+std::vector<std::uint8_t> encode_image(const tela_outputs& outputs, const std::filesystem::path& image,
+                                       std::string_view metadata_json = {}, int compression = -1);
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
                  std::string_view metadata_json = {}, int compression = -1);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,

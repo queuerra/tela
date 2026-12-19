@@ -732,6 +732,29 @@ tela render --ref dancer.png:640x1120 --ref stage.png:640x1120 --size 640x1120 -
 - **Cost:** about 4.3 GB of VRAM for the INT8 v2 weights plus one `rows x 5376` BF16 buffer; the control blocks run dense attention (the DiT keeps `--spark`).
 - **Not yet supported on H3 (rejected upfront):** ControlNet inpaint (mask / source channels), image-only H3 checkpoints, context windowing, `--step-cache` / `--reuse` / `--ref-cache` / `--ref-tokens pcrg`, the CodecOPSD `:ref` LoRA, `--canvas` / `--mask` / `--facefix`, `--capture-hessians`, and DiT formats other than INT8 / BF16. Under `--spark` the control blocks run dense (one `[tela:perf] event=controlnet_dense_attention` line).
 
+### Encrypt generated files with `--pubkey`
+
+Pass an OpenPGP public key file to `tela render`. Install GnuPG with `--recipient-file` support and put `gpg` on `PATH`, or set `TELA_GPG` to its executable. Verify the recipient's fingerprint before exporting the key. The render machine does not need a secret key.
+
+```bash
+gpg --armor --export "$RECIPIENT_FINGERPRINT" > recipient.asc
+tela render -i face.png --upscaler relayvsr -o result.png --metadata sidecar --pubkey recipient.asc
+```
+
+This produces `result.png.gpg` and `result.json.gpg` on a fresh run. Specify the original media extension with `-o`. Tela appends `.gpg` and checks for collisions on that name. Without `-o`, the default filename omits the prompt. If the key is invalid or encryption fails, Tela stops rather than saving plaintext.
+
+On the machine with the matching secret key, decrypt to a pipe to avoid writing a plaintext copy:
+
+```bash
+gpg --decrypt result.png.gpg | ffplay -autoexit -i pipe:0
+gpg --decrypt result.json.gpg
+```
+
+- The same option protects video, audio, latent and request `.safetensors` files. Embedded metadata stays inside the encrypted file. Use `--metadata none` to omit it. Pass `--pubkey` again on each render, including replays.
+- Intermediate frames, shot videos and raw audio stay in memory. Long `--shots` jobs need enough RAM for all shots, with matching dimensions, frame rates and audio tracks. Encrypted MP4 uses fragmented MP4 for pipe output.
+- Tela disables the terminal preview, prompt disk cache and frame spill. It refuses Hessian capture and reference processing that requires a temporary MP4.
+- This protects `tela render` output files only. It does not encrypt inputs, existing files, filenames, shell history, process arguments, logs, `--dry-run` output, swap or crash dumps. Keep the key file and tool paths trusted throughout the render. Server and ComfyUI outputs are separate.
+
 ### Reproducible Metadata (`--metadata` & `--from`)
 
 By default `tela render` embeds the resolved `RenderSpec` JSON (including `"tela_version"`, resolved checkpoint, dimensions, frame count, seed, refs, and options) directly inside the output file (`--metadata embed`), so any render can be recreated 1:1 with `--from`. Pass `--metadata none` to opt out cleanly for social uploads, or `--metadata sidecar` to write an atomic `<out>.json` file beside the output:
@@ -1110,6 +1133,7 @@ python3 tools/calibrate_plato_key.py \
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
 | `--name <template>` | `$TELA_OUTPUT_NAME` | Filename template when `-o` is omitted or a directory (supports `%date:...%`, `%time:...%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders) |
+| `--pubkey <file>` | off | Encrypt `tela render` outputs as `.gpg` files using an OpenPGP public key. |
 | `--metadata <mode>` | `embed` | Render metadata export for `tela render`: `embed` (default: writes PNG `tEXt` chunk `tela`, MP4/image ffmpeg `comment` tag, or `.safetensors` header `tela` key with replayable `RenderSpec` JSON + `tela_version`), `sidecar` (atomically writes `<out>.json` beside the output), or `none` (clean output with no metadata for social uploads) |
 | `--from <path>` | off | Load a saved `RenderSpec` from an embedded `.png`, `.mp4`/`.mov`/`.mkv`/`.jpg`/`.webp`, `.safetensors`, or `.json` sidecar to recreate 1:1; any explicit CLI flags override the loaded fields (never overwrites the source file unless `-o` is given) |
 | `--crf <0..51>` | `16` (or `$TELA_CRF`) | H.264 quality for `.mp4` output (`libx264` CRF or NVENC `-cq`); `0` = lossless |
