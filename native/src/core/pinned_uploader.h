@@ -35,6 +35,7 @@ class PinnedUploader {
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
   static constexpr int k_default_threads = 4;
+  static int default_threads() noexcept;
 
   class DrainGuard {
    public:
@@ -54,7 +55,7 @@ class PinnedUploader {
 
   explicit PinnedUploader(const char* note_tag = "uploader_unpinned",
                           std::size_t slot_bytes = k_default_slot_bytes,
-                          int threads = k_default_threads);
+                          int threads = 0);
   ~PinnedUploader() noexcept;
   PinnedUploader(const PinnedUploader&) = delete;
   PinnedUploader& operator=(const PinnedUploader&) = delete;
@@ -129,6 +130,7 @@ class PinnedUploader {
   std::atomic<bool> ready_{false};
   std::byte* host_bounce_ = nullptr;
   std::size_t host_bounce_alloc_bytes_ = 0;
+  std::vector<std::size_t> order_buf_;
   std::vector<std::thread> workers_;
   std::mutex op_mu_;
   std::mutex mu_;

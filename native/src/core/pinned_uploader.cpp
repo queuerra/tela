@@ -18,19 +18,31 @@ bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes, std::s
 }
 
 template <class CopyT>
-std::vector<std::size_t> sort_indices(std::span<const CopyT> copies) {
-  std::vector<std::size_t> order;
-  order.reserve(copies.size());
+void sort_indices_into(std::span<const CopyT> copies, std::vector<std::size_t>& order) {
+  order.clear();
+  if (order.capacity() < copies.size()) order.reserve(copies.size());
+  bool sorted = true;
+  const os::MappedFile* prev_file = nullptr;
+  std::size_t prev_off = 0;
   for (std::size_t i = 0; i < copies.size(); ++i) {
-    if (copies[i].src.bytes > 0) order.push_back(i);
+    const auto& src = copies[i].src;
+    if (src.bytes == 0) continue;
+    if (!order.empty() && sorted) {
+      const auto pf = reinterpret_cast<std::uintptr_t>(prev_file);
+      const auto cf = reinterpret_cast<std::uintptr_t>(src.file);
+      if (cf < pf || (cf == pf && src.offset_bytes < prev_off)) sorted = false;
+    }
+    prev_file = src.file;
+    prev_off = src.offset_bytes;
+    order.push_back(i);
   }
+  if (sorted || order.size() <= 1) return;
   std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
     const auto& sa = copies[a].src;
     const auto& sb = copies[b].src;
     if (sa.file != sb.file) return reinterpret_cast<std::uintptr_t>(sa.file) < reinterpret_cast<std::uintptr_t>(sb.file);
     return sa.offset_bytes < sb.offset_bytes;
   });
-  return order;
 }
 
 template <class CopyT>
@@ -54,11 +66,16 @@ std::size_t coalesce_span(std::span<const CopyT> copies, const std::vector<std::
 
 }
 
+int PinnedUploader::default_threads() noexcept {
+  const unsigned hc = std::thread::hardware_concurrency();
+  return hc > 0 ? std::clamp(static_cast<int>(hc / 2), k_default_threads, 8) : k_default_threads;
+}
+
 PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int threads)
     : note_tag_(note_tag ? note_tag : "uploader_unpinned"),
       slot_bytes_(((slot_bytes > 0 ? slot_bytes : k_default_slot_bytes) + k_direct_align_bytes - 1) &
                   ~(k_direct_align_bytes - 1)),
-      threads_(threads > 0 ? threads : 1) {
+      threads_(threads > 0 ? threads : default_threads()) {
   try {
     for (int t = 1; t < threads_; ++t) workers_.emplace_back([this, t] { worker_loop(t); });
   } catch (const std::exception&) {
@@ -259,7 +276,8 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
 
 void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream) {
   std::lock_guard<std::mutex> op_lock(op_mu_);
-  const std::vector<std::size_t> order = sort_indices(copies);
+  sort_indices_into(copies, order_buf_);
+  const std::vector<std::size_t>& order = order_buf_;
   if (order.empty()) return;
   if (!ensure_gpu()) {
     bool needs_sync = false;
@@ -432,7 +450,8 @@ void PinnedUploader::read_host(void* dst_host, const ByteSource& src) {
 
 void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
   std::lock_guard<std::mutex> op_lock(op_mu_);
-  const std::vector<std::size_t> order = sort_indices(copies);
+  sort_indices_into(copies, order_buf_);
+  const std::vector<std::size_t>& order = order_buf_;
   if (order.empty()) return;
   for (std::size_t i = 0; i < order.size();) {
     const HostCopy& first = copies[order[i]];

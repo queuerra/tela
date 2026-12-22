@@ -650,10 +650,10 @@ struct DitShape {
 };
 
 struct ModeMetrics {
-  std::size_t slot_bytes = 0, ring_bytes = 0, max_hdr_bytes = 0, max_qkv_bytes = 0;
+  std::size_t slot_bytes = 0, ring_bytes = 0, max_hdr_bytes = 0, max_qkv_bytes = 0, max_fc2_bytes = 0;
 };
 
-constexpr const char* k_ring_names[] = {"none", "block", "linear_2slot"};
+constexpr const char* k_ring_names[] = {"none", "block", "linear_3slot", "linear_2slot"};
 constexpr double k_pcie_gbps = 24.0;
 
 ModeMetrics compute_mode_metrics(const Weights& w, const H3Mode& mode) {
@@ -662,7 +662,8 @@ ModeMetrics compute_mode_metrics(const Weights& w, const H3Mode& mode) {
     const BlockSpan& sp = w.block_span[i];
     m.max_hdr_bytes = std::max(m.max_hdr_bytes, sp.header_bytes);
     m.max_qkv_bytes = std::max(m.max_qkv_bytes, sp.linear_bytes[0]);
-    if (mode.ring_mode == RingMode::linear_2slot) {
+    m.max_fc2_bytes = std::max(m.max_fc2_bytes, sp.linear_bytes[3]);
+    if (is_linear_ring(mode.ring_mode)) {
       for (int j = 0; j < 4; ++j) {
         std::size_t pj = (j == 0 ? round_up(sp.header_bytes, std::size_t(256)) : 0) +
                          round_up(sp.linear_bytes[j], std::size_t(256));
@@ -675,7 +676,8 @@ ModeMetrics compute_mode_metrics(const Weights& w, const H3Mode& mode) {
       m.slot_bytes = std::max(m.slot_bytes, b_sz);
     }
   }
-  m.ring_bytes = 2 * m.slot_bytes;
+  const int slots = ring_slots_for(mode.ring_mode);
+  m.ring_bytes = std::size_t(slots > 0 ? slots : 2) * m.slot_bytes;
   return m;
 }
 
@@ -710,7 +712,7 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
   };
 
   std::vector<H3Mode> modes;
-  modes.reserve(6);
+  modes.reserve(10);
   auto add = [&](int qkv, int g, bool sb, bool sr, RingMode rm) {
     modes.push_back({qkv, g, sb, sr, rm});
   };
@@ -720,11 +722,20 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
   const int q_base = q2k > 0 ? q2k : l2_default;
   if (fused_quant && auto_qkv && q2k > 0 && q2k != l2_default) add(q2k, 1, false, false, RingMode::block);
   if (has_block_branch) add(q_base, 1, true, false, RingMode::block);
+  add(l2_default, 1, has_block_branch, false, RingMode::linear_3slot);
+  if (q_base != l2_default) add(q_base, 1, has_block_branch, false, RingMode::linear_3slot);
   add(q_base, 1, has_block_branch, false, RingMode::linear_2slot);
   if (fused_quant) {
-    if (q2k > 0 && can_head_group(2)) add(q2k, 2, has_block_branch, true, RingMode::linear_2slot);
-    if (q1k > 0 && can_head_group(4)) add(q1k, 4, has_block_branch, true, RingMode::linear_2slot);
+    if (q2k > 0 && can_head_group(2)) {
+      add(q2k, 2, has_block_branch, true, RingMode::linear_3slot);
+      add(q2k, 2, has_block_branch, true, RingMode::linear_2slot);
+    }
+    if (q1k > 0 && can_head_group(4)) {
+      add(q1k, 4, has_block_branch, true, RingMode::linear_3slot);
+      add(q1k, 4, has_block_branch, true, RingMode::linear_2slot);
+    }
   } else {
+    add(0, 1, has_block_branch, true, RingMode::linear_3slot);
     add(0, 1, has_block_branch, true, RingMode::linear_2slot);
   }
   return modes;
@@ -912,7 +923,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.out_scratch, std::max<std::size_t>(b.out_scratch_bytes, 256), attention_out, attention_out);
   slots.add(b.mlp_scratch, std::max<std::size_t>(b.mlp_scratch_bytes, 256), mlp, mlp);
   slots.add(b.ref_branch_scratch, model.ref_lora ? model.ref_lora->scratch_bytes(s.ref_rows) : 0, attention_in, mlp);
-  if (mode.ring_mode == RingMode::linear_2slot) {
+  if (is_linear_ring(mode.ring_mode)) {
     if (const std::size_t hdr = compute_mode_metrics(model.weights, mode).max_hdr_bytes; hdr > 0)
       slots.add(b.block_hdr_stage, hdr, attention_in, mlp);
   }
@@ -928,15 +939,31 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
 
 double mode_extra_ms(const H3Mode& mode, const plan::Settings& attention, double block_compute_ms) noexcept {
   const double step_ms = double(block_count) * block_compute_ms;
-  double extra = mode.head_groups == 4 ? 0.04 * step_ms
-                 : mode.head_groups == 2 ? 0.015 * step_ms
-                 : mode.qkv_chunk > 0 ? 0.005 * step_ms : 0.0;
+  double extra = mode.head_groups == 4 ? 0.10 * step_ms
+                 : mode.head_groups == 2 ? 0.06 * step_ms
+                 : mode.qkv_chunk > 0 ? 0.04 * step_ms : 0.0;
   if (mode.stream_branch) extra += 0.002 * step_ms;
   if (mode.skip_reuse &&
       (attention.reuse_blocks > 0 || attention.step_cache == plan::StepCache::reuse ||
        attention.ref_cache != plan::RefCache::off))
     extra += 0.15 * step_ms;
   return extra;
+}
+
+double estimate_block_compute_ms(const Model& model, int rows, const plan::Settings& attention) noexcept {
+  const double r = double(std::max(rows, 1));
+  const double sms = double(std::max(1, model.profile.facts.sms));
+  const linear::Format fmt = model.profile.precision.weights;
+  const double tops_per_sm = fmt == linear::Format::bf16 ? 1.0
+                             : (fmt == linear::Format::int4 && model.profile.precision.linear != linear::Path::w4a8) ||
+                                       fmt == linear::Format::nvfp4
+                                   ? 4.2
+                                   : 2.9;
+  const double lin_ops = 7.707e8 * r;
+  const double attn_frac = (attention.variant == plan::Variant::spark && rows >= 8192) ? 0.25 : 1.0;
+  const double attn_ops = attn_frac * 4.0 * double(heads) * r * r * double(head_dim);
+  const double est_tops = sms * tops_per_sm;
+  return std::max(0.5, ((lin_ops + attn_ops) / (est_tops * 1e12)) * 1000.0);
 }
 
 void append_copies(std::vector<Copy>& dst, std::vector<Copy> src, std::size_t dst_offset) {
@@ -974,8 +1001,7 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
   out.budget = vram::usable_bytes(
       device, model.arena.capacity() + lc_mapped + model.heap.mapped() + model.branch_heap.mapped() + control_mapped,
       model.vram_budget, control_fixed);
-  const double blk_ms = std::max(0.5, (double(std::max(shape.rows, 1)) / 30000.0) *
-                                          (128.0 / double(std::max(1, model.profile.facts.sms))) * 8.0);
+  const double blk_ms = estimate_block_compute_ms(model, shape.rows, attention);
   out.opts.reserve(out.modes.size());
   out.extra_vram.reserve(out.modes.size());
   for (const H3Mode& mode : out.modes) {
@@ -997,7 +1023,8 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
                                  : std::span<const std::size_t>{},
         .extra_ms = mode_extra_ms(mode, attention, blk_ms),
         .non_overlap_ms = mode.ring_mode == RingMode::linear_2slot
-                              ? std::clamp(double(mm.max_qkv_bytes) / (k_pcie_gbps * 1e6), 0.5, 4.0) : 0.0,
+                              ? std::clamp(double(mm.max_qkv_bytes + mm.max_fc2_bytes) / (k_pcie_gbps * 1e6), 0.5, 8.0)
+                              : 0.0,
         .allow_graph = !mode.stream_branch,
     };
     out.opts.push_back(o);
@@ -1088,9 +1115,10 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   model.buffers.liteca_host_history = liteca_host_history;
 
   std::size_t floor_bytes = 0, slot_bytes = 0;
+  const int r_slots = streaming ? ring_slots_for(chosen.ring_mode) : 0;
   if (streaming) {
     slot_bytes = compute_mode_metrics(w, chosen).slot_bytes;
-    final_slots.add(model.buffers.stream_ring, 2 * slot_bytes, attention_in, mlp);
+    final_slots.add(model.buffers.stream_ring, std::size_t(r_slots) * slot_bytes, attention_in, mlp);
   } else if (chosen_idx == 0 && stage_bytes > final_slots.peak() &&
              model.heap.used() + model.branch_heap.used() + plan.extra_vram[0] + stage_bytes <= plan.budget) {
     floor_bytes = stage_bytes;
@@ -1132,10 +1160,11 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   model.resident_blocks = resident;
   model.branch_resident_blocks = (streaming && chosen.stream_branch && plan.has_block_branch) ? resident : block_count;
   model.stream_pieces = {};
+  if (!streaming) model.stream_ring.reset();
   if (streaming) {
     model.stream_pieces.slot_bytes = slot_bytes;
     const int n_streamed = block_count - resident;
-    if (chosen.ring_mode == RingMode::linear_2slot) {
+    if (is_linear_ring(chosen.ring_mode)) {
       model.stream_pieces.copies.reserve(std::size_t(n_streamed) * 4);
       for (int blk = resident; blk < block_count; ++blk) {
         const BlockSpan& sp = w.block_span[blk];
@@ -1164,7 +1193,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
     log("dit_stream",
         std::format("resident={}/{} streamed={} ring={} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f} branch_mib={:.1f}",
                     resident, block_count, n_streamed, k_ring_names[int(chosen.ring_mode)],
-                    double(2 * slot_bytes) / (1024.0 * 1024.0), double(model.arena.capacity()) / (1024.0 * 1024.0),
+                    double(std::size_t(r_slots) * slot_bytes) / (1024.0 * 1024.0), double(model.arena.capacity()) / (1024.0 * 1024.0),
                     double(model.heap.mapped()) / (1024.0 * 1024.0),
                     double(model.branch_heap.mapped()) / (1024.0 * 1024.0)));
   }
@@ -1523,15 +1552,22 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
   Result result;
   TimerEvents timer;
-  result.refiner_ms = timer.elapsed_ms(stream, [&] {
-    run_refiner(model, b.text_states, text, b.text, stream);
-    if (has_cfg) {
-      if (text_u != text) detail::init_text_tables(model, text_u, stream);
-      CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
-                                 request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-      run_refiner(model, b.text_states, text_u, cfg.text, stream, false);
-    }
-  });
+  {
+    const bool pinned_refiner = model.refiner_pinned != nullptr && !model.refiner_pinned->is_pinned() &&
+                                model.refiner_pinned->pin(0, model.refiner_pinned->size(), 0, nullptr);
+    Pinned::UnpinGuard refiner_unpin(pinned_refiner ? model.refiner_pinned.get() : nullptr);
+    gpu::StreamSyncGuard refiner_sync(pinned_refiner ? stream : nullptr);
+    result.refiner_ms = timer.elapsed_ms(stream, [&] {
+      run_refiner(model, b.text_states, text, b.text, stream);
+      if (has_cfg) {
+        if (text_u != text) detail::init_text_tables(model, text_u, stream);
+        CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
+                                   request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+        run_refiner(model, b.text_states, text_u, cfg.text, stream, false);
+      }
+    });
+    refiner_sync.dismiss();
+  }
 
   Arena dwd_cap_arena;
   DwdCapture dwd_capture{};

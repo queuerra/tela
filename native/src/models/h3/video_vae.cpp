@@ -1154,6 +1154,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   if (!resident) {
     ring_pieces = impl_->layers.pieces(1);
     ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
+    ring->prefetch();
   }
   DecodeTap tap;
   run_vit_batch(c, ring.get(), nullptr, impl_->precision, 0, pers, impl_->static_bytes, impl_->slot_bytes, 1, 1, 1, t, h,
@@ -1193,6 +1194,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   if (!resident) {
     ring_pieces = impl_->layers.pieces(p.num_chunks * p.tile_groups);
     ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
+    ring->prefetch();
   }
   D2hStager stager(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
                    impl_->pinned_io ? impl_->pinned_io->size() : 0,

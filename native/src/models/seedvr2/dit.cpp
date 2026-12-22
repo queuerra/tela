@@ -93,6 +93,7 @@ bool SeedVr2Dit::free_vram(cudaStream_t stream) {
   clear_graph_cache();
   step_stage_.reset();
   scratch_.release();
+  stream_ring_.reset();
   ring_arena_.release();
   win_even_.buf.release();
   win_odd_.buf.release();
@@ -111,6 +112,7 @@ void SeedVr2Dit::release_vram() noexcept {
   clear_graph_cache();
   step_stage_.reset();
   scratch_.release();
+  stream_ring_.reset();
   ring_arena_.release();
   win_even_.buf.release();
   win_odd_.buf.release();
@@ -330,10 +332,11 @@ void SeedVr2Dit::run_body(const float* x_cthw_dev, const float* cond_cthw_dev, f
   const auto* hbase = reinterpret_cast<const std::byte*>(heap_.base());
   const std::size_t branch_stride = std::size_t(6) * d;
 
-  std::unique_ptr<Ring> ring;
+  Ring::PassGuard ring_pass;
   if (!all_resident) {
-    ring = std::make_unique<Ring>(ring_pieces_, ring_slots_, ring_arena_.at(0), stream, heap_.stream_uploader());
-    ring->prefetch();
+    if (!stream_ring_) stream_ring_ = std::make_unique<Ring>();
+    ring_pass = stream_ring_->begin_pass(ring_pieces_, ring_slots_, ring_arena_.at(0), stream, heap_.stream_uploader());
+    stream_ring_->prefetch();
   }
 
   for (int i = 0; i < arch_.depth; ++i) {
@@ -347,7 +350,7 @@ void SeedVr2Dit::run_body(const float* x_cthw_dev, const float* cond_cthw_dev, f
     if (i < resident_blocks_) {
       run_block(ctx, i, hbase + blk.heap_offset, mod_vid, mod_txt, vid, txt, win, txt_len, mlp_chunk, is_final);
     } else {
-      auto guard = ring->lease(i - resident_blocks_);
+      auto guard = stream_ring_->lease(i - resident_blocks_);
       const std::byte* slot_ptr = guard.ptr;
       if (!blk.f16_ranges.empty()) {
         quant::cast_f16_ranges(blk.f16_ranges, const_cast<std::byte*>(slot_ptr), stream);
@@ -372,6 +375,7 @@ void SeedVr2Dit::run_body(const float* x_cthw_dev, const float* cond_cthw_dev, f
     }
     if (on_block && !all_resident) on_block(on_block_ctx, i + 1, arch_.depth);
   }
+  ring_pass.finish();
 
   auto vid_out_tok = ctx.alloc<__nv_bfloat16>(vid_rows, k_vid_out_patch_rows);
   if (arch_.has_vid_out_norm) {
@@ -471,7 +475,10 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
   }
   stage_all_resident_mods(stream);
 
-  const bool want_graph = all_resident && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
+  const bool can_stream_graph = !all_resident && ring_slots_ > 0 && ring_arena_.capacity() > 0 &&
+                                !ring_pieces_.copies.empty() && heap_.host_is_pinned() &&
+                                heap_.stream_uploader() == nullptr;
+  const bool want_graph = (all_resident || can_stream_graph) && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
   if (!want_graph) {
     if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
     else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
@@ -483,20 +490,25 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
 
   const WarmShapeKey shape_key{device_,     t_lat,           h_lat,        w_lat,
                                txt_len,     arch_.depth,     arch_.dim,    arch_.heads,
-                               arch_.mm_layers, mlp_chunk,   arch_.weight_format, arch_.mlp_kind,
-                               arch_.rope_kind};
+                               arch_.mm_layers, mlp_chunk,   resident_blocks_, all_resident ? 0 : ring_slots_,
+                               arch_.weight_format, arch_.mlp_kind, arch_.rope_kind};
   if (!graph_cache_.is_warmed(shape_key)) {
-    run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, true, stream,
-             nullptr, nullptr);
+    run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, all_resident,
+             stream, nullptr, nullptr);
     graph_cache_.mark_warmed(shape_key);
     if (total_calls < 2) perf::state().record_graph_off(perf::k_off_single_step);
     if (on_block) on_block(on_block_ctx, arch_.depth, arch_.depth);
     return;
   }
 
+  if (!all_resident) {
+    if (!stream_ring_) stream_ring_ = std::make_unique<Ring>();
+    stream_ring_->prepare_resources(ring_slots_, false);
+  }
   const GraphKey gkey{
       shape_key,
       weights_hash_,
+      all_resident ? 0 : hash_pieces(ring_pieces_),
       reinterpret_cast<std::uintptr_t>(x_cthw_dev),
       reinterpret_cast<std::uintptr_t>(cond_cthw_dev),
       reinterpret_cast<std::uintptr_t>(txt_src),
@@ -514,19 +526,20 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
       reinterpret_cast<std::uintptr_t>(win_even_.txt_win_offsets),
       reinterpret_cast<std::uintptr_t>(win_odd_.txt_win_offsets),
       reinterpret_cast<std::uintptr_t>(fixed_.rope_freqs),
+      all_resident ? 0 : reinterpret_cast<std::uintptr_t>(ring_arena_.at(0)),
       reinterpret_cast<std::uintptr_t>(scratch_.at(0)),
       scratch_.capacity(),
       stream,
   };
 
   const model::GraphCaptureResult cap = model::capture_or_replay(graph_cache_, gkey, stream, [&] {
-    run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, true, stream,
-             nullptr, nullptr);
+    run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, all_resident,
+             stream, nullptr, nullptr);
   });
   if (cap.status == model::GraphReplay::fallback) {
     if (cap.error) perf::state().note("cuda_graph_error", cap.error);
-    run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, true, stream,
-             on_block, on_block_ctx);
+    run_body(x_cthw_dev, cond_cthw_dev, v_out_cthw_dev, txt_src, t_lat, h_lat, w_lat, txt_len, mlp_chunk, all_resident,
+             stream, on_block, on_block_ctx);
     return;
   }
   if (on_block) on_block(on_block_ctx, arch_.depth, arch_.depth);

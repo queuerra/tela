@@ -114,7 +114,7 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
   }
   const DenseOperands ops = carve_dense(args.path, args.workspace, eff_kv, args.heads);
   prepare_dense(args.path, src, plan.order, eff_kv, args.heads, ops, stream);
-  run_dense(args.path, src, plan.order, args.rows, args.heads, ops, pick_shape(args.path, args.device), args.out,
+  run_dense(args.path, src, plan.order, args.rows, args.heads, ops, pick_shape(args.path, args.device, eff_kv), args.out,
             stream, 0, eff_kv);
 }
 

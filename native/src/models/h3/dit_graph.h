@@ -19,6 +19,8 @@ struct WarmShapeKey {
   int swiglu_chunk = 0;
   bool swiglu_quant = true;
   bool liteca_accum = false;
+  int resident_blocks = block_count;
+  RingMode ring_mode = RingMode::none;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
@@ -39,6 +41,8 @@ struct GraphKey {
   bool has_lagged = false;
   bool liteca_accum = false;
   int liteca_va_begin = 0;
+  int resident_blocks = block_count;
+  RingMode ring_mode = RingMode::none;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
@@ -59,6 +63,8 @@ struct GraphKey {
   std::uintptr_t plan_state_ptr = 0;
   std::uintptr_t plan_scratch_ptr = 0;
   std::uintptr_t ref_branch_scratch_ptr = 0;
+  std::uintptr_t stream_ring_ptr = 0;
+  std::uintptr_t block_hdr_stage_ptr = 0;
   std::uintptr_t step_curve_ptr = 0;
   std::uintptr_t step_ranges_ptr = 0;
   std::uintptr_t step_row_mod_ptr = 0;
@@ -67,6 +73,7 @@ struct GraphKey {
   std::uintptr_t liteca_w_ptr = 0;
   std::uintptr_t liteca_accum_ptr = 0;
   std::uint64_t liteca_active_hash = 0;
+  std::uint64_t stream_pieces_hash = 0;
   std::uint64_t weights_hash = 0;
   bool operator==(const GraphKey&) const = default;
 };

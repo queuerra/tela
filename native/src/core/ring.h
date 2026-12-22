@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -21,6 +22,7 @@
 
 namespace tela {
 
+struct DevCopy;
 class PinnedUploader;
 
 struct PinBudget {
@@ -45,7 +47,7 @@ struct RingWindow {
   bool can_issue() const noexcept { return issued < count && issued < released + slots; }
   int next_issue() noexcept { return issued++; }
   void check_acquire_range(int piece) const {
-    if (piece < 0 || piece >= count)
+    if (piece < released || piece >= count)
       throw std::out_of_range("Ring::acquire: no piece " + std::to_string(piece));
   }
   void check_acquired(int piece) const {
@@ -101,6 +103,23 @@ class RingFeeder {
     if (err) std::rethrow_exception(err);
   }
 
+  void reset(int count, int slots) {
+    std::unique_lock<std::mutex> lock(mu_);
+    active_ = false;
+    cv_main_.wait(lock, [&] { return !in_upload_ || stop_; });
+    count_ = count;
+    slots_ = slots;
+    issued_ = 0;
+    released_ = 0;
+    error_ = nullptr;
+  }
+
+  void pause() noexcept {
+    std::unique_lock<std::mutex> lock(mu_);
+    active_ = false;
+    cv_main_.wait(lock, [&] { return !in_upload_ || stop_; });
+  }
+
   void stop() noexcept {
     if (!thread_.joinable()) return;
     {
@@ -113,39 +132,45 @@ class RingFeeder {
 
   bool had_activity() const noexcept {
     std::lock_guard<std::mutex> lock(mu_);
-    return issued_ > 0 || active_;
+    return had_activity_ || issued_ > 0 || active_;
   }
 
  private:
   void loop() noexcept {
-    try {
-      for (;;) {
-        int piece = -1;
-        {
-          std::unique_lock<std::mutex> lock(mu_);
-          cv_feeder_.wait(lock, [&] {
-            return stop_ || (active_ && issued_ < count_ && issued_ < released_ + slots_);
-          });
-          if (stop_ || issued_ >= count_) return;
-          piece = issued_;
-        }
+    for (;;) {
+      int piece = -1;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_feeder_.wait(lock, [&] {
+          return stop_ || (active_ && issued_ < count_ && issued_ < released_ + slots_);
+        });
+        if (stop_) return;
+        piece = issued_;
+        in_upload_ = true;
+        had_activity_ = true;
+      }
+      try {
         upload_(piece);
+      } catch (...) {
+        if (on_error_) {
+          try {
+            on_error_();
+          } catch (...) {
+          }
+        }
         {
           std::lock_guard<std::mutex> lock(mu_);
-          ++issued_;
+          in_upload_ = false;
+          active_ = false;
+          error_ = std::current_exception();
         }
         cv_main_.notify_all();
-      }
-    } catch (...) {
-      if (on_error_) {
-        try {
-          on_error_();
-        } catch (...) {
-        }
+        continue;
       }
       {
         std::lock_guard<std::mutex> lock(mu_);
-        error_ = std::current_exception();
+        in_upload_ = false;
+        ++issued_;
       }
       cv_main_.notify_all();
     }
@@ -162,6 +187,8 @@ class RingFeeder {
   int issued_ = 0;
   int released_ = 0;
   bool active_ = false;
+  bool in_upload_ = false;
+  bool had_activity_ = false;
   bool stop_ = false;
   std::exception_ptr error_;
 };
@@ -243,6 +270,8 @@ struct Pieces {
   }
 };
 
+std::uint64_t hash_pieces(const Pieces& pieces) noexcept;
+
 class Ring {
  public:
   class Guard {
@@ -303,11 +332,44 @@ class Ring {
     Guard g1_, g0_;
   };
 
-  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
+  class PassGuard {
+   public:
+    PassGuard() = default;
+    explicit PassGuard(Ring* ring) noexcept : ring_(ring) {}
+    PassGuard(const PassGuard&) = delete;
+    PassGuard& operator=(const PassGuard&) = delete;
+    PassGuard(PassGuard&& o) noexcept : ring_(std::exchange(o.ring_, nullptr)) {}
+    PassGuard& operator=(PassGuard&& o) noexcept {
+      if (this != &o) {
+        if (ring_) ring_->abort_pass();
+        ring_ = std::exchange(o.ring_, nullptr);
+      }
+      return *this;
+    }
+    ~PassGuard() noexcept {
+      if (ring_) ring_->abort_pass();
+    }
+
+    void finish() {
+      if (Ring* r = std::exchange(ring_, nullptr)) r->finish_pass();
+    }
+
+   private:
+    Ring* ring_ = nullptr;
+  };
+
+  Ring() noexcept;
+  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr,
+       std::span<const int> order = {});
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
   Ring& operator=(const Ring&) = delete;
-  const std::byte* slot(int piece) const { return device_ + std::size_t(window_.slot_of(piece)) * pieces_.slot_bytes; }
+  void prepare_resources(int slots, bool use_feeder = false);
+  [[nodiscard]] PassGuard begin_pass(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute,
+                                     PinnedUploader* uploader = nullptr, std::span<const int> order = {});
+  void finish_pass();
+  void abort_pass() noexcept;
+  const std::byte* slot(int piece) const { return device_ + std::size_t(window_.slot_of(piece)) * pieces_->slot_bytes; }
   void prefetch();
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
@@ -319,16 +381,25 @@ class Ring {
   void release_nothrow(int piece) noexcept;
 
  private:
-  const Pieces& pieces_;
-  PinnedUploader* uploader_;
-  RingWindow window_;
-  std::byte* device_;
-  cudaStream_t compute_;
-  std::vector<gpu::Event> copied_, freed_;
+  const Pieces* pieces_ = nullptr;
+  std::vector<int> order_;
+  PinnedUploader* uploader_ = nullptr;
+  RingWindow window_{};
+  std::byte* device_ = nullptr;
+  cudaStream_t compute_ = nullptr;
+  // Each stream enqueues its wait before the other can re-record the slot fence.
+  std::vector<gpu::Event> ready_;
+  gpu::Event join_;
   gpu::Stream copy_;
+  std::vector<DevCopy> batch_;
   std::exception_ptr issue_error_;
-  int dev_ = 0;
+  int dev_ = -1;
+  bool pass_active_ = false;
   std::unique_ptr<RingFeeder> feeder_;
+  const gpu::Event& fence(int piece) const noexcept { return ready_[std::size_t(window_.slot_of(piece))]; }
+  void ensure_resources(int slots, bool need_feeder);
+  void configure_pass(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute,
+                      PinnedUploader* uploader, std::span<const int> order);
   void upload_piece(int piece);
   void issue();
 };

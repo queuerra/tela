@@ -109,7 +109,6 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int r = blockIdx.x;
-  const int slot = blockIdx.y * warps + warp;
   const int max_rows = max(a.rows, a.kv_rows);
   const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
   const bool has_rope = (a.rope != nullptr && a.rope_pairs > 0);
@@ -118,170 +117,185 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
     if (r < max_rows && tid < a.rope_pairs) s_rope[tid] = a.rope[std::size_t(r) * a.rope_pairs + tid];
     __syncthreads();
   }
-  if (r >= max_rows || slot >= total_heads) return;
+  if (r >= max_rows) return;
 
   const bool paired_qk = (a.q_heads == a.kv_heads && a.kv_out == nullptr && a.kv_rows == a.rows);
-  bool is_q = false;
-  int h = 0;
-  if (paired_qk) {
-    is_q = (slot & 1) == 0;
-    h = slot >> 1;
-  } else if (slot >= a.q_heads + a.kv_heads) {
-    if (r >= a.kv_rows) return;
-    h = slot - a.q_heads - a.kv_heads;
-    const T* src = reinterpret_cast<const T*>(a.v) + std::size_t(r) * a.kv_row_stride + std::size_t(h) * a.kv_head_stride;
-    T* dst = reinterpret_cast<T*>(a.kv_out) + (std::size_t(a.kv_heads + h) * a.kv_rows + r) * D;
-    copy_head<D, T>(dst, src, lane);
-    return;
-  } else {
-    is_q = slot < a.q_heads;
-    h = is_q ? slot : slot - a.q_heads;
-    if (r >= (is_q ? a.rows : a.kv_rows)) return;
-  }
+  for (int slot = warp; slot < total_heads; slot += warps) {
+    bool is_q = false;
+    int h = 0;
+    if (paired_qk) {
+      is_q = (slot & 1) == 0;
+      h = slot >> 1;
+    } else if (slot >= a.q_heads + a.kv_heads) {
+      if (r >= a.kv_rows) continue;
+      h = slot - a.q_heads - a.kv_heads;
+      const T* src = reinterpret_cast<const T*>(a.v) + std::size_t(r) * a.kv_row_stride + std::size_t(h) * a.kv_head_stride;
+      T* dst = reinterpret_cast<T*>(a.kv_out) + (std::size_t(a.kv_heads + h) * a.kv_rows + r) * D;
+      copy_head<D, T>(dst, src, lane);
+      continue;
+    } else {
+      is_q = slot < a.q_heads;
+      h = is_q ? slot : slot - a.q_heads;
+      if (r >= (is_q ? a.rows : a.kv_rows)) continue;
+    }
 
-  if (is_q && a.norm == Norm::none && !has_rope) return;
+    if (is_q && a.norm == Norm::none && !has_rope) continue;
 
-  const long long r_stride = is_q ? a.row_stride : a.kv_row_stride;
-  const long long h_stride = is_q ? a.head_stride : a.kv_head_stride;
-  T* ptr = reinterpret_cast<T*>(is_q ? a.q : a.k) + std::size_t(r) * r_stride + std::size_t(h) * h_stride;
-  T* kv_dst = (!is_q && a.kv_out != nullptr) ? (reinterpret_cast<T*>(a.kv_out) + (std::size_t(h) * a.kv_rows + r) * D) : nullptr;
+    const long long r_stride = is_q ? a.row_stride : a.kv_row_stride;
+    const long long h_stride = is_q ? a.head_stride : a.kv_head_stride;
+    T* ptr = reinterpret_cast<T*>(is_q ? a.q : a.k) + std::size_t(r) * r_stride + std::size_t(h) * h_stride;
+    T* kv_dst = (!is_q && a.kv_out != nullptr) ? (reinterpret_cast<T*>(a.kv_out) + (std::size_t(h) * a.kv_rows + r) * D) : nullptr;
 
-  if (!is_q && a.norm == Norm::none && !has_rope) {
-    if (kv_dst != nullptr) copy_head<D, T>(kv_dst, ptr, lane);
-    return;
-  }
+    if (!is_q && a.norm == Norm::none && !has_rope) {
+      if (kv_dst != nullptr) copy_head<D, T>(kv_dst, ptr, lane);
+      continue;
+    }
 
-  float ss = 0.f;
-  if constexpr (D == 64) {
-    const float2 fv = Tr::to_f2(reinterpret_cast<const Vec2*>(ptr)[lane]);
-    ss = fv.x * fv.x + fv.y * fv.y;
-    float inv = 1.f;
-    if (a.norm != Norm::none) {
+    float ss = 0.f;
+    if constexpr (D == 64) {
+      const float2 fv = Tr::to_f2(reinterpret_cast<const Vec2*>(ptr)[lane]);
+      ss = fv.x * fv.x + fv.y * fv.y;
+      float inv = 1.f;
+      if (a.norm != Norm::none) {
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-      inv = rsqrtf(ss * (1.f / 64.f) + a.eps);
-    }
-    float x0 = fv.x, x1 = fv.y;
-    if (a.norm == Norm::rms) {
-      x0 *= inv;
-      x1 *= inv;
-    } else if (a.norm == Norm::rms_weight) {
-      const float2 wv = Tr::to_f2(reinterpret_cast<const Vec2*>(is_q ? a.q_norm : a.k_norm)[lane]);
-      x0 = x0 * inv * wv.x;
-      x1 = x1 * inv * wv.y;
-    }
-    if (!has_rope) {
-      const Vec2 out = Tr::from_f2(x0, x1);
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        inv = rsqrtf(ss * (1.f / 64.f) + a.eps);
+      }
+      float x0 = fv.x, x1 = fv.y;
+      if (a.norm == Norm::rms) {
+        x0 *= inv;
+        x1 *= inv;
+      } else if (a.norm == Norm::rms_weight) {
+        const float2 wv = Tr::to_f2(reinterpret_cast<const Vec2*>(is_q ? a.q_norm : a.k_norm)[lane]);
+        x0 = x0 * inv * wv.x;
+        x1 = x1 * inv * wv.y;
+      }
+      if (!has_rope) {
+        const Vec2 out = Tr::from_f2(x0, x1);
+        reinterpret_cast<Vec2*>(ptr)[lane] = out;
+        if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
+        continue;
+      }
+      const int p = a.rope_pairs;
+      if (p == 32) {
+        const float x0_p = __shfl_xor_sync(0xffffffffu, x0, 16);
+        const float x1_p = __shfl_xor_sync(0xffffffffu, x1, 16);
+        const int idx = (lane & 15) * 2;
+        const float2 cs0 = s_rope[idx];
+        const float2 cs1 = s_rope[idx + 1];
+        const float y0 = (lane < 16) ? fmaf(x0, cs0.x, -(x0_p * cs0.y)) : fmaf(x0_p, cs0.y, x0 * cs0.x);
+        const float y1 = (lane < 16) ? fmaf(x1, cs1.x, -(x1_p * cs1.y)) : fmaf(x1_p, cs1.y, x1 * cs1.x);
+        const Vec2 out = Tr::from_f2(y0, y1);
+        reinterpret_cast<Vec2*>(ptr)[lane] = out;
+        if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
+        continue;
+      }
+      fmem[warp][2 * lane] = x0;
+      fmem[warp][2 * lane + 1] = x1;
+      __syncwarp();
+      const Vec2 out = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane),
+                                   rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane + 1));
       reinterpret_cast<Vec2*>(ptr)[lane] = out;
       if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
-      return;
-    }
-    fmem[warp][2 * lane] = x0;
-    fmem[warp][2 * lane + 1] = x1;
-    __syncwarp();
-    const int p = a.rope_pairs;
-    const Vec2 out = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane),
-                                 rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane + 1));
-    reinterpret_cast<Vec2*>(ptr)[lane] = out;
-    if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
-  } else if constexpr (D == 128) {
-    const uint2 raw = reinterpret_cast<const uint2*>(ptr)[lane];
-    const Vec2* v2 = reinterpret_cast<const Vec2*>(&raw);
-    const float2 f0 = Tr::to_f2(v2[0]);
-    const float2 f1 = Tr::to_f2(v2[1]);
-    ss = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
-    float inv = 1.f;
-    if (a.norm != Norm::none) {
+    } else if constexpr (D == 128) {
+      const uint2 raw = reinterpret_cast<const uint2*>(ptr)[lane];
+      const Vec2* v2 = reinterpret_cast<const Vec2*>(&raw);
+      const float2 f0 = Tr::to_f2(v2[0]);
+      const float2 f1 = Tr::to_f2(v2[1]);
+      ss = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+      float inv = 1.f;
+      if (a.norm != Norm::none) {
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-      inv = rsqrtf(ss * (1.f / 128.f) + a.eps);
-    }
-    float x0 = f0.x, x1 = f0.y, x2 = f1.x, x3 = f1.y;
-    if (a.norm == Norm::rms) {
-      x0 *= inv;
-      x1 *= inv;
-      x2 *= inv;
-      x3 *= inv;
-    } else if (a.norm == Norm::rms_weight) {
-      const uint2 wraw = reinterpret_cast<const uint2*>(is_q ? a.q_norm : a.k_norm)[lane];
-      const Vec2* w2 = reinterpret_cast<const Vec2*>(&wraw);
-      const float2 wf0 = Tr::to_f2(w2[0]);
-      const float2 wf1 = Tr::to_f2(w2[1]);
-      x0 = x0 * inv * wf0.x;
-      x1 = x1 * inv * wf0.y;
-      x2 = x2 * inv * wf1.x;
-      x3 = x3 * inv * wf1.y;
-    }
-    if (!has_rope) {
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        inv = rsqrtf(ss * (1.f / 128.f) + a.eps);
+      }
+      float x0 = f0.x, x1 = f0.y, x2 = f1.x, x3 = f1.y;
+      if (a.norm == Norm::rms) {
+        x0 *= inv;
+        x1 *= inv;
+        x2 *= inv;
+        x3 *= inv;
+      } else if (a.norm == Norm::rms_weight) {
+        const uint2 wraw = reinterpret_cast<const uint2*>(is_q ? a.q_norm : a.k_norm)[lane];
+        const Vec2* w2 = reinterpret_cast<const Vec2*>(&wraw);
+        const float2 wf0 = Tr::to_f2(w2[0]);
+        const float2 wf1 = Tr::to_f2(w2[1]);
+        x0 = x0 * inv * wf0.x;
+        x1 = x1 * inv * wf0.y;
+        x2 = x2 * inv * wf1.x;
+        x3 = x3 * inv * wf1.y;
+      }
+      if (!has_rope) {
+        uint2 out;
+        auto* op = reinterpret_cast<Vec2*>(&out);
+        op[0] = Tr::from_f2(x0, x1);
+        op[1] = Tr::from_f2(x2, x3);
+        reinterpret_cast<uint2*>(ptr)[lane] = out;
+        if (kv_dst != nullptr) reinterpret_cast<uint2*>(kv_dst)[lane] = out;
+        continue;
+      }
+      fmem[warp][4 * lane] = x0;
+      fmem[warp][4 * lane + 1] = x1;
+      fmem[warp][4 * lane + 2] = x2;
+      fmem[warp][4 * lane + 3] = x3;
+      __syncwarp();
+      const int p = a.rope_pairs;
       uint2 out;
       auto* op = reinterpret_cast<Vec2*>(&out);
-      op[0] = Tr::from_f2(x0, x1);
-      op[1] = Tr::from_f2(x2, x3);
+      op[0] = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane),
+                          rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 1));
+      op[1] = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 2),
+                          rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 3));
       reinterpret_cast<uint2*>(ptr)[lane] = out;
       if (kv_dst != nullptr) reinterpret_cast<uint2*>(kv_dst)[lane] = out;
-      return;
-    }
-    fmem[warp][4 * lane] = x0;
-    fmem[warp][4 * lane + 1] = x1;
-    fmem[warp][4 * lane + 2] = x2;
-    fmem[warp][4 * lane + 3] = x3;
-    __syncwarp();
-    const int p = a.rope_pairs;
-    uint2 out;
-    auto* op = reinterpret_cast<Vec2*>(&out);
-    op[0] = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane),
-                        rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 1));
-    op[1] = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 2),
-                        rope_elem<D, T>(fmem[warp], s_rope, p, 4 * lane + 3));
-    reinterpret_cast<uint2*>(ptr)[lane] = out;
-    if (kv_dst != nullptr) reinterpret_cast<uint2*>(kv_dst)[lane] = out;
-  } else {
-    __shared__ __align__(16) T bmem[warps][D];
-    if (lane < D / 8) reinterpret_cast<uint4*>(bmem[warp])[lane] = reinterpret_cast<const uint4*>(ptr)[lane];
-    __syncwarp();
-    float vals[3];
-#pragma unroll
-    for (int i = 0; i < 3; ++i) {
-      const int d = lane + i * 32;
-      if (d < D) {
-        const float x = Tr::to_f(bmem[warp][d]);
-        vals[i] = x;
-        ss += x * x;
-      }
-    }
-    float inv = 1.f;
-    if (a.norm != Norm::none) {
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-      inv = rsqrtf(ss / float(D) + a.eps);
-    }
-    const T* w = (a.norm == Norm::rms_weight) ? reinterpret_cast<const T*>(is_q ? a.q_norm : a.k_norm) : nullptr;
-#pragma unroll
-    for (int i = 0; i < 3; ++i) {
-      const int d = lane + i * 32;
-      if (d < D) {
-        float x = vals[i];
-        if (a.norm == Norm::rms) x *= inv;
-        else if (a.norm == Norm::rms_weight) x = x * inv * Tr::to_f(w[d]);
-        fmem[warp][d] = x;
-      }
-    }
-    __syncwarp();
-    if (has_rope) {
-      const int p = a.rope_pairs;
-      for (int j = lane; j < p; j += 32) {
-        const float2 cs = s_rope[j];
-        const float x1 = fmem[warp][j];
-        const float x2 = fmem[warp][j + p];
-        bmem[warp][j] = Tr::from_f(x1 * cs.x - x2 * cs.y);
-        bmem[warp][j + p] = Tr::from_f(x2 * cs.x + x1 * cs.y);
-      }
-      for (int d = 2 * p + lane; d < D; d += 32) bmem[warp][d] = Tr::from_f(fmem[warp][d]);
     } else {
-      for (int d = lane; d < D; d += 32) bmem[warp][d] = Tr::from_f(fmem[warp][d]);
+      __shared__ __align__(16) T bmem[warps][D];
+      if (lane < D / 8) reinterpret_cast<uint4*>(bmem[warp])[lane] = reinterpret_cast<const uint4*>(ptr)[lane];
+      __syncwarp();
+      float vals[3];
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        const int d = lane + i * 32;
+        if (d < D) {
+          const float x = Tr::to_f(bmem[warp][d]);
+          vals[i] = x;
+          ss += x * x;
+        }
+      }
+      float inv = 1.f;
+      if (a.norm != Norm::none) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        inv = rsqrtf(ss / float(D) + a.eps);
+      }
+      const T* w = (a.norm == Norm::rms_weight) ? reinterpret_cast<const T*>(is_q ? a.q_norm : a.k_norm) : nullptr;
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        const int d = lane + i * 32;
+        if (d < D) {
+          float x = vals[i];
+          if (a.norm == Norm::rms) x *= inv;
+          else if (a.norm == Norm::rms_weight) x = x * inv * Tr::to_f(w[d]);
+          fmem[warp][d] = x;
+        }
+      }
+      __syncwarp();
+      if (has_rope) {
+        const int p = a.rope_pairs;
+        for (int j = lane; j < p; j += 32) {
+          const float2 cs = s_rope[j];
+          const float x1 = fmem[warp][j];
+          const float x2 = fmem[warp][j + p];
+          bmem[warp][j] = Tr::from_f(x1 * cs.x - x2 * cs.y);
+          bmem[warp][j + p] = Tr::from_f(x2 * cs.x + x1 * cs.y);
+        }
+        for (int d = 2 * p + lane; d < D; d += 32) bmem[warp][d] = Tr::from_f(fmem[warp][d]);
+      } else {
+        for (int d = lane; d < D; d += 32) bmem[warp][d] = Tr::from_f(fmem[warp][d]);
+      }
+      __syncwarp();
+      copy_head<D, T>(ptr, bmem[warp], lane, kv_dst);
     }
-    __syncwarp();
-    copy_head<D, T>(ptr, bmem[warp], lane, kv_dst);
   }
 }
 
@@ -655,8 +669,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
   const bool need_prepare = (a.norm != Norm::none) || (a.rope != nullptr && a.rope_pairs > 0) || (a.kv_out != nullptr);
   if (need_prepare) {
     const int eff_kv_rows = a.kv_rows > 0 ? a.kv_rows : a.rows;
-    const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
-    const dim3 grid(std::max(a.rows, eff_kv_rows), (total_heads + 7) / 8);
+    const dim3 grid(std::max(a.rows, eff_kv_rows), 1);
     prepare_kernel<D, T><<<grid, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
   }
@@ -668,7 +681,9 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
-    if (tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
+    const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
+    const bool short_seg = (D == 64) && (a.rows <= segs * 320);
+    if (!short_seg && tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
       if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
       else launch_attend<D, 8, false, T>(a, stream);
       return;

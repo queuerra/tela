@@ -68,6 +68,14 @@ std::uint64_t hash_weights(const Model& model) {
   return h;
 }
 
+bool can_capture_streamed(const Model& model) noexcept {
+  const Buffers& b = model.buffers;
+  if (b.branch_streamed || b.stream_ring == nullptr || b.ring_mode == RingMode::none) return false;
+  if (model.stream_pieces.copies.empty()) return false;
+  if (model.heap.stream_uploader() != nullptr || model.branch_heap.stream_uploader() != nullptr) return false;
+  return model.heap.host_is_pinned();
+}
+
 int current_graph_device(const Model& model) {
   if (model.heap.device() >= 0) return model.heap.device();
   int dev = 0;
@@ -79,13 +87,14 @@ WarmShapeKey make_warm_shape_key(const Model& model, int rows, bool liteca_accum
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          b.swiglu_quant, liteca_accum, p.weights, p.linear, p.dense, p.sparse};
+          b.swiglu_quant, liteca_accum, model.resident_blocks, b.ring_mode, p.weights, p.linear, p.dense, p.sparse};
 }
 
 GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream,
                         const LiteCaPass* liteca) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
+  const bool streamed = model.resident_blocks < block_count;
   return {
       .device = current_graph_device(model),
       .rows = layout.rows,
@@ -99,6 +108,8 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .has_lagged = has_lagged,
       .liteca_accum = liteca != nullptr,
       .liteca_va_begin = liteca ? liteca->va_begin : 0,
+      .resident_blocks = model.resident_blocks,
+      .ring_mode = b.ring_mode,
       .weights = p.weights,
       .linear = p.linear,
       .dense = p.dense,
@@ -119,6 +130,8 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .plan_state_ptr = reinterpret_cast<std::uintptr_t>(b.plan_state),
       .plan_scratch_ptr = reinterpret_cast<std::uintptr_t>(b.plan_scratch),
       .ref_branch_scratch_ptr = reinterpret_cast<std::uintptr_t>(b.ref_branch_scratch),
+      .stream_ring_ptr = streamed ? reinterpret_cast<std::uintptr_t>(b.stream_ring) : 0,
+      .block_hdr_stage_ptr = streamed ? reinterpret_cast<std::uintptr_t>(b.block_hdr_stage) : 0,
       .step_curve_ptr = reinterpret_cast<std::uintptr_t>(b.step_curve),
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
@@ -127,6 +140,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
       .liteca_accum_ptr = (liteca && liteca->cache) ? liteca->cache->accum_ptr() : 0,
       .liteca_active_hash = (liteca && liteca->cache) ? liteca->cache->graph_hash() : 0,
+      .stream_pieces_hash = streamed ? hash_pieces(model.stream_pieces) : 0,
       .weights_hash = hash_weights(model),
   };
 }
@@ -169,7 +183,8 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
   if (model.hessian_capture != nullptr) return {false, nn::k_off_hessian_capture};
   if (stream == nullptr) return {false, perf::k_off_default_stream};
-  if (model.resident_blocks < block_count) return {false, perf::k_off_streamed_blocks};
+  if (model.resident_blocks < block_count && !can_capture_streamed(model))
+    return {false, perf::k_off_streamed_blocks};
   if (model.buffers.branch_streamed) return {false, k_off_streamed_branch};
   if (request.layout_no_kf.rows > 0) return {false, perf::k_off_dynamic_layout};
   if (request.spectral.active()) return {false, k_off_spectral_trace};
@@ -263,6 +278,10 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   }
 
   stage_step_tables(b, step, stream);
+  if (model.resident_blocks < block_count) {
+    if (!model.stream_ring) model.stream_ring = std::make_unique<Ring>();
+    model.stream_ring->prepare_resources(ring_slots_for(b.ring_mode), false);
+  }
   perf::FusionList saved_fusions;
   if (!cached) {
     saved_fusions = perf::state().snapshot().fusions;

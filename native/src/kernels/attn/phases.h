@@ -70,7 +70,7 @@ struct Shape {
 
 Source source(const Args& args, int queries);
 
-Shape pick_shape(Path path, const Device& device);
+Shape pick_shape(Path path, const Device& device, int rows = 0);
 std::size_t dense_bytes(Path path, int rows, int heads);
 DenseOperands carve_dense(Path path, void* workspace, int rows, int heads);
 void prepare_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,

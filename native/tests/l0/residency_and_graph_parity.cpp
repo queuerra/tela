@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "models/seedvr2/config.h"
@@ -14,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -132,6 +134,32 @@ void verify_ring_slots1_and_dual_lease_raii(cudaStream_t stream) {
   for (int p = 0; p < k_pieces; ++p)
     pieces.copies.push_back({Copy{host.data() + std::size_t(p) * k_slot, 0, k_slot}});
 
+  for (int slots : {1, 2, 3}) {
+    constexpr std::array<int, 4> order{1, 2, 4, 5};
+    Arena arena;
+    arena.resize(std::size_t(slots) * k_slot);
+    Pinned result(order.size() * k_slot);
+    PinnedUploader uploader;
+    for (bool feeder : {false, true}) {
+      Ring ring;
+      for (int pass = 0; pass < 2; ++pass) {
+        std::memset(result.data(), 0, result.size());
+        auto rp = ring.begin_pass(pieces, slots, static_cast<std::byte*>(arena.at(0)), stream,
+                                  feeder ? &uploader : nullptr, order);
+        ring.prefetch();
+        for (std::size_t i = 0; i < order.size(); ++i) {
+          auto g = ring.lease(int(i));
+          CUDA_CHECK(cudaMemcpyAsync(result.data() + i * k_slot, g.ptr, k_slot, cudaMemcpyDeviceToHost, stream));
+        }
+        rp.finish();
+        gpu::sync_download(stream);
+        for (std::size_t i = 0; i < order.size(); ++i)
+          require(std::memcmp(result.data() + i * k_slot, host.data() + std::size_t(order[i]) * k_slot, k_slot) == 0,
+                  "filtered persistent ring overwrote an outstanding slot or loaded the wrong source");
+      }
+    }
+  }
+
   Pinned check_a(k_slot), check_b(k_slot);
 
   // 1. ring_slots = 1 single-slot sequential streaming
@@ -248,12 +276,16 @@ void verify_residency_and_graph_parity(cudaStream_t stream) {
   require(rel_l2_f32(after_park_eager, eager_1000) == 0.0, "post-park eager restore rel_l2 != 0.0");
   require(rel_l2_f32(after_park_graph, eager_1000) == 0.0, "post-park graph restore rel_l2 != 0.0");
 
-  // 3. Rebudget down to tight streaming budget (resident_blocks < depth) -> bit-exact parity
+  // 3. Rebudget down to tight streaming budget (resident_blocks < depth) -> eager & graph bit-exact parity
   dit.release_vram();
   dit.load(st, arch, linear::Format::bf16, std::size_t(1) << 20, {}, stream);
   require(dit.resident_blocks() < arch.depth, "rebudget to 1 MiB must force Ring streaming");
   const auto streamed_1000 = eval(dit, 1000.0f, plan::CudaGraph::off);
   require(rel_l2_f32(streamed_1000, eager_1000) == 0.0, "rebudget Ring-streamed output rel_l2 != 0.0");
+  for (int rep = 0; rep < 3; ++rep) {
+    const auto streamed_graph = eval(dit, 1000.0f, plan::CudaGraph::on);
+    require(rel_l2_f32(streamed_graph, eager_1000) == 0.0, "streamed CUDA graph output rel_l2 != 0.0");
+  }
 
   // 4. Park while streamed -> restore -> bit-exact parity; then rebudget back to full -> graph parity
   dit.free_vram(stream);

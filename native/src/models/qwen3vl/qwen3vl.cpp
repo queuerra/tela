@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -996,12 +997,10 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
 
   int cuda_dev = 0;
   CUDA_CHECK(cudaGetDevice(&cuda_dev));
-  gpu::Event start = gpu::Event::create();
-  gpu::Event copied[2] = {gpu::Event::create(), gpu::Event::create()};
-  gpu::Event freed[2] = {gpu::Event::create(), gpu::Event::create()};
-  gpu::Stream copy = gpu::Stream::create(true, true);
-  start.record(compute);
-  start.wait_on(copy);
+  gpu::Event ready[2] = {gpu::Event::create(), gpu::Event::create()};
+  gpu::Stream copy = gpu::Stream::create(true, true, true);
+  ready[0].record(compute);
+  ready[0].wait_on(copy);
 
   std::mutex mu;
   std::condition_variable cv;
@@ -1029,7 +1028,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
           cv.wait(lk, [&] { return released > layer - ring_slots || stop; });
           if (stop) return;
           lk.unlock();
-          freed[s].wait_on(copy);
+          ready[s].wait_on(copy);
         }
         const auto& layer_copies = e.host.pieces.copies[static_cast<std::size_t>(e.host.vision_piece_count + layer)];
         batch.clear();
@@ -1050,7 +1049,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
           }
         }
         e.uploader->upload_batch(batch, copy);
-        copied[s].record(copy);
+        ready[s].record(copy);
         {
           std::lock_guard<std::mutex> lk(mu);
           enqueued = layer + 1;
@@ -1094,9 +1093,9 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
         cv.wait(lk, [&] { return enqueued > layer || err != nullptr; });
         if (err) std::rethrow_exception(err);
       }
-      copied[s].wait_on(compute);
+      ready[s].wait_on(compute);
       run_layer_fn(layer, dev[s]);
-      freed[s].record(compute);
+      ready[s].record(compute);
       {
         std::lock_guard<std::mutex> lk(mu);
         released = layer + 1;
@@ -1316,15 +1315,14 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
 
   const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2), nullptr}};
   std::unique_ptr<Ring> pinned_ring;
-  std::unique_ptr<Pieces> lm_only_pieces;
   int lm_piece_offset = e.host.vision_piece_count;
   if (s.spans.empty()) {
     if (e.host.is_pinned()) {
       if (e.host.vision_piece_count > 0) {
-        lm_only_pieces = std::make_unique<Pieces>(
-            Pieces{{e.host.pieces.copies.begin() + e.host.vision_piece_count, e.host.pieces.copies.end()},
-                   e.host.pieces.slot_bytes});
-        pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
+        const int lm_count = static_cast<int>(e.host.pieces.copies.size()) - e.host.vision_piece_count;
+        std::vector<int> lm_order(static_cast<std::size_t>(lm_count));
+        for (int i = 0; i < lm_count; ++i) lm_order[static_cast<std::size_t>(i)] = e.host.vision_piece_count + i;
+        pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream, nullptr, lm_order);
       } else {
         pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
       }
@@ -1339,9 +1337,9 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   } else {
     if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
     PinnedUploader::DrainGuard v_drain(*e.uploader);
-    Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
-                  e.host.pieces.slot_bytes};
-    Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream, e.uploader.get());
+    std::vector<int> v_order(static_cast<std::size_t>(e.host.vision_piece_count));
+    for (int i = 0; i < e.host.vision_piece_count; ++i) v_order[static_cast<std::size_t>(i)] = i;
+    Ring v_ring(e.host.pieces, plan.ring_slots, at(Layout::ring), stream, e.uploader.get(), v_order);
     v_ring.prefetch();
     run_vision_pieces(v_ring, cfg, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
                       plan.max_vision_patches, stream);
@@ -1920,13 +1918,11 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
   const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
 
   std::unique_ptr<Ring> pinned_ring;
-  std::unique_ptr<Pieces> lm_only_pieces;
   int lm_piece_offset = e.host.vision_piece_count;
   if (!use_lm_vram && e.host.is_pinned()) {
-    const auto begin_it = e.host.pieces.copies.begin() + e.host.vision_piece_count;
-    lm_only_pieces = std::make_unique<Pieces>(
-        Pieces{{begin_it, begin_it + layer_limit}, e.host.pieces.slot_bytes});
-    pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
+    std::vector<int> lm_order(static_cast<std::size_t>(layer_limit));
+    for (int i = 0; i < layer_limit; ++i) lm_order[static_cast<std::size_t>(i)] = e.host.vision_piece_count + i;
+    pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream, nullptr, lm_order);
     pinned_ring->prefetch();
     lm_piece_offset = 0;
   }

@@ -281,7 +281,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
 
   perf::state().record_fusion("qkv_chunk", true);
   std::array<std::vector<lora::Factors>, 3> br_sub;
-  const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts));
+  const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts), total_rows);
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
   const auto* dense_inv = is_dense ? (dense_order + std::size_t(heads) * total_rows) : nullptr;
 
@@ -456,37 +456,38 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     throw std::logic_error("evaluate: SLG layer skipping cannot be combined with ControlNet");
   // Avoid aliasing race: controlnet::begin writes b.video_rows, which aliases b.stream_ring.
   if (control) controlnet::begin(model, request, layout, stream);
-  std::optional<Ring> ring;
-  const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
-  const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
+  StreamOrder order;
+  Ring::PassGuard ring_pass;
+  Ring* ring = nullptr;
+  const bool linear_ring = is_linear_ring(b.ring_mode);
+  const int pieces_per_block = StreamOrder::width(b.ring_mode);
   if (model.resident_blocks < block_count) {
-    const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks) * pieces_per_block;
+    const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks) * std::size_t(pieces_per_block);
     if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
-    PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
-    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
-    ring->prefetch();
+    std::span<const int> selected;
+    if (skip_block_mask) selected = order.select(model.resident_blocks, b.ring_mode, skip_block_mask);
+    if (!skip_block_mask || !selected.empty()) {
+      PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
+      if (!model.stream_ring) model.stream_ring = std::make_unique<Ring>();
+      ring = model.stream_ring.get();
+      ring_pass = ring->begin_pass(model.stream_pieces, ring_slots_for(b.ring_mode),
+                                   static_cast<std::byte*>(b.stream_ring), stream, ring_up, selected);
+      ring->prefetch();
+    }
   }
+  int next_piece = 0;
   gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
     const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-    if (skip_blk) {
-      if (block >= model.resident_blocks) {
-        if (linear_2slot) {
-          const int p_base = (block - model.resident_blocks) * 4;
-          for (int k = 0; k < 4; ++k) (void)ring->lease(p_base + k);
-        } else {
-          (void)ring->lease(block - model.resident_blocks);
-        }
-      }
-    } else if (block < model.resident_blocks) {
+    if (!skip_blk && block < model.resident_blocks) {
       run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
-    } else if (linear_2slot) {
-      const int p_base = (block - model.resident_blocks) * 4;
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
-    } else {
-      auto guard = ring->lease(block - model.resident_blocks);
+    } else if (!skip_blk && linear_ring) {
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, ring, next_piece, liteca);
+      next_piece += pieces_per_block;
+    } else if (!skip_blk) {
+      auto guard = ring->lease(next_piece++);
       Block local =
           rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
       if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
@@ -505,6 +506,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
       model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
     }
   }
+  ring_pass.finish();
 }
 
 void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
@@ -1009,7 +1011,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   Ring::Guard g0;
   if (linear_ring) {
     if (at.block >= block_count) throw std::logic_error("run_block: only DiT blocks stream through the linear ring");
-    if (!b.block_hdr_stage) throw std::logic_error("run_block: block_hdr_stage not prepared for linear_2slot");
+    if (!b.block_hdr_stage) throw std::logic_error("run_block: block_hdr_stage not prepared for linear ring");
     const std::size_t header_bytes = w.block_span[at.block].header_bytes;
     g0 = linear_ring->lease(linear_p_base + 0);
     CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, header_bytes, cudaMemcpyDeviceToDevice, stream));
@@ -1144,6 +1146,17 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
   const linear::Path path = model.profile.precision.linear;
 
   const bool offloaded = model.refiner_pinned != nullptr;
+  const bool pinned_here = offloaded && !model.refiner_pinned->is_pinned() &&
+                           model.refiner_pinned->pin(0, model.refiner_pinned->size(), 0, nullptr);
+  struct RefinerUnpin {
+    Pinned* buf = nullptr;
+    cudaStream_t stream = nullptr;
+    ~RefinerUnpin() noexcept {
+      if (!buf) return;
+      gpu::drain_teardown(stream);
+      buf->unpin();
+    }
+  } refiner_unpin{pinned_here ? model.refiner_pinned.get() : nullptr, stream};
   bf16 *d_norm1 = nullptr, *d_norm2 = nullptr, *d_q_norm = nullptr, *d_k_norm = nullptr;
   std::byte* d_lin = nullptr;
   std::size_t avail_lin = 0;

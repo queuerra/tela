@@ -86,6 +86,8 @@ struct WarmShapeKey {
   int num_heads = 0;
   int intermediate_size = 0;
   int linear_chunk_rows = 0;
+  int resident_blocks = 0;
+  int ring_slots = 0;
   linear::Format format = linear::Format::bf16;
   bool use_fp8_attn = false;
 
@@ -96,6 +98,7 @@ struct GraphKey {
   WarmShapeKey shape{};
   std::uint64_t weights_hash = 0;
   std::uint64_t lora_generation = 0;
+  std::uint64_t ring_pieces_hash = 0;
   std::uintptr_t z_ptr = 0;
   std::uintptr_t v_ptr = 0;
   std::uintptr_t cond_h_ptr = 0;
@@ -103,6 +106,7 @@ struct GraphKey {
   std::uintptr_t rope_sin_ptr = 0;
   std::uintptr_t adaln_slot_ptr = 0;
   std::uintptr_t final_silu_slot_ptr = 0;
+  std::uintptr_t ring_arena_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
   cudaStream_t stream = nullptr;
@@ -203,6 +207,7 @@ class Ideogram4Dit {
   int ring_slots_ = 0;
   Arena ring_arena_;
   Pieces ring_pieces_;
+  std::unique_ptr<Ring> stream_ring_;
 
   Arena cond_arena_;
   __nv_bfloat16* cond_h_dev_ = nullptr;

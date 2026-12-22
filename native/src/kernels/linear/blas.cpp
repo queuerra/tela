@@ -186,12 +186,21 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
   const bool large = (g.m >= 1024 && g.n >= 1024 && g.k >= 1024 && g.batches == 1);
   if (!large) return true;
 
-  if (sm == 86 && g.ab_type == CUDA_R_8I) {
-    if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x5, out))
-      return true;
-    if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, out))
-      return true;
-    try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, out);
+  if (sm == 86) {
+    if (g.ab_type == CUDA_R_8I) {
+      if (g.n < 14336) {
+        if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x5, out))
+          return true;
+        if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, out))
+          return true;
+        try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, out);
+      }
+    } else if (g.ab_type == CUDA_R_16BF) {
+      if (!try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x5, out))
+        try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, -1, out);
+    } else if (g.ab_type == CUDA_R_16F && g.compute == CUBLAS_COMPUTE_16F && g.n >= 2048) {
+      try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, -1, out);
+    }
   } else if (sm == 89) {
     if (g.ab_type == CUDA_R_16BF) {
       try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x5, out);

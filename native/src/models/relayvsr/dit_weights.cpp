@@ -396,6 +396,7 @@ void RelayDit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
   const int restore_from = was_parked ? 0 : resident_blocks_;
   const std::size_t keep_bytes =
       (target_res < arch_.depth) ? blocks_[static_cast<std::size_t>(target_res)].heap_offset : heap_.used_bytes();
+  stream_ring_.reset();
   ring_arena_.release();
   heap_.set_resident(keep_bytes, stream, target_res < arch_.depth ? HostPin::tail : HostPin::unpinned);
   if (target_res == 0 && target_res < arch_.depth) heap_.pin_host_tail(0);

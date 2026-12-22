@@ -89,6 +89,8 @@ struct WarmShapeKey {
   int heads = 0;
   int mm_layers = 0;
   int mlp_chunk_rows = 0;
+  int resident_blocks = 0;
+  int ring_slots = 0;
   linear::Format weight_format = linear::Format::bf16;
   MlpKind mlp_kind = MlpKind::swiglu;
   RopeKind rope_kind = RopeKind::mm_lang_3d;
@@ -99,6 +101,7 @@ struct WarmShapeKey {
 struct GraphKey {
   WarmShapeKey shape{};
   std::uint64_t weights_hash = 0;
+  std::uint64_t ring_pieces_hash = 0;
   std::uintptr_t x_ptr = 0;
   std::uintptr_t cond_ptr = 0;
   std::uintptr_t txt_ptr = 0;
@@ -116,6 +119,7 @@ struct GraphKey {
   std::uintptr_t txt_off_even_ptr = 0;
   std::uintptr_t txt_off_odd_ptr = 0;
   std::uintptr_t rope_freqs_ptr = 0;
+  std::uintptr_t ring_arena_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
   cudaStream_t stream = nullptr;
@@ -197,6 +201,7 @@ class SeedVr2Dit {
   int ring_slots_ = 0;
   Arena ring_arena_;
   Pieces ring_pieces_;
+  std::unique_ptr<Ring> stream_ring_;
 
   Arena step_arena_;
   __nv_bfloat16* t_sin_dev_ = nullptr;

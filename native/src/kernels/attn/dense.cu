@@ -603,7 +603,12 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
         }
       } else {
         float t[8][4], top[2];
-        scores_and_scale<k_pair>(kt, ks, qa, lane, t, top);
+        if constexpr (k_pair) {
+          scores_and_scale_fp8(kt, base + S::scales + uint32_t((slot == 0 ? stages - 1 : slot - 1) * S::per_stage), qa,
+                               lane, t, top);
+        } else {
+          scores_and_scale<false>(kt, ks, qa, lane, t, top);
+        }
         reduce_top(top, qs);
         if (!__any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + p.pv_tau) ||
                                          ((live_q & 2u) && top[1] > m[1] + p.pv_tau)))
@@ -790,7 +795,7 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t)
 }
 #endif
 
-Shape pick_shape(Path path, const Device& device) {
+Shape pick_shape(Path path, const Device& device, int rows) {
   switch (path) {
     case Path::mma_int8_f16:
       return device.smem_per_sm >= Smem<PvF16, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
@@ -798,6 +803,8 @@ Shape pick_shape(Path path, const Device& device) {
       if (device.smem_per_sm >= 2 * (Smem<PvFp8, 2>::total_bytes + 1024)) return Shape{4, 2};
       return device.smem_per_sm >= Smem<PvFp8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
     case Path::mma_int8:
+      if ((rows == 0 || rows >= 6144) && device.smem_per_sm >= 2 * (Smem<PvInt8, 2>::total_bytes + 1024))
+        return Shape{4, 2};
       return device.smem_per_sm >= Smem<PvInt8, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
       return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);

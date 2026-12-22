@@ -52,6 +52,7 @@ bool RelayDit::free_vram(cudaStream_t stream) {
   clear_graph_cache();
   step_stage_.reset();
   scratch_.release();
+  stream_ring_.reset();
   ring_arena_.release();
   rope_arena_.release();
   kv_cache_arena_.release();
@@ -73,6 +74,7 @@ void RelayDit::release_vram() noexcept {
   clear_graph_cache();
   step_stage_.reset();
   scratch_.release();
+  stream_ring_.reset();
   ring_arena_.release();
   rope_arena_.release();
   kv_cache_arena_.release();
@@ -423,10 +425,11 @@ void RelayDit::run_chunk(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw
   const auto* hbase = reinterpret_cast<const std::byte*>(heap_.base());
   const std::size_t mod_stride = std::size_t(6) * d;
 
-  std::unique_ptr<Ring> ring;
+  Ring::PassGuard ring_pass;
   if (!all_resident) {
-    ring = std::make_unique<Ring>(ring_pieces_, ring_slots_, ring_arena_.at(0), stream, heap_.stream_uploader());
-    ring->prefetch();
+    if (!stream_ring_) stream_ring_ = std::make_unique<Ring>();
+    ring_pass = stream_ring_->begin_pass(ring_pieces_, ring_slots_, ring_arena_.at(0), stream, heap_.stream_uploader());
+    stream_ring_->prefetch();
   }
 
   for (int i = 0; i < arch_.depth; ++i) {
@@ -437,7 +440,7 @@ void RelayDit::run_chunk(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw
     if (i < resident_blocks_) {
       run_block(ctx, i, hbase + blk.heap_offset, mod_ptr, hidden, chunk_rope, fc, hp, wp, past, store_kv, mlp_chunk);
     } else {
-      auto guard = ring->lease(i - resident_blocks_);
+      auto guard = stream_ring_->lease(i - resident_blocks_);
       const std::byte* slot_ptr = guard.ptr;
       if (!blk.f16_ranges.empty()) {
         quant::cast_f16_ranges(blk.f16_ranges, const_cast<std::byte*>(slot_ptr), stream);
@@ -448,6 +451,7 @@ void RelayDit::run_chunk(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw
     }
     if (on_block && !all_resident) on_block(on_block_ctx, i + 1, arch_.depth);
   }
+  ring_pass.finish();
 
   auto head_out = ctx.alloc<__nv_bfloat16>(rows, 4 * arch_.out_channels);
   const nn::AdaNorm head_ada = nn::AdaNorm::layer(nullptr, k_dit_norm_eps, head_shift_dev_, head_scale_dev_);
@@ -564,24 +568,34 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
   }
   stage_all_resident_mods(stream);
 
-  const bool can_graph = !multi_chunk && all_resident && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
+  const bool can_stream_graph = !all_resident && ring_slots_ > 0 && ring_arena_.capacity() > 0 &&
+                                !ring_pieces_.copies.empty() && heap_.host_is_pinned() &&
+                                heap_.stream_uploader() == nullptr;
+  const bool can_graph =
+      !multi_chunk && (all_resident || can_stream_graph) && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
   if (can_graph) {
     const norm::Range r0{0, k_frames * hp * wp, 0};
     step_stage_.upload(range_dev_, &r0, sizeof(r0), stream,
                        "relayvsr::dit: range staging fell back to pageable H2D");
     const WarmShapeKey shape_key{device_,     k_frames,   h_in,         w_in,         h_lat,        w_lat,
-                                 arch_.depth, arch_.dim,  arch_.heads,  arch_.ffn_dim, mlp_chunk,    arch_.weight_format};
+                                 arch_.depth, arch_.dim,  arch_.heads,  arch_.ffn_dim, mlp_chunk,
+                                 resident_blocks_, all_resident ? 0 : ring_slots_, arch_.weight_format};
     if (!graph_cache_.is_warmed(shape_key)) {
       run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, 0, k_frames, h_in, w_in, h_lat,
-                w_lat, mlp_chunk, true, false, stream, nullptr, nullptr);
+                w_lat, mlp_chunk, all_resident, false, stream, nullptr, nullptr);
       graph_cache_.mark_warmed(shape_key);
       perf::state().record_graph_off(perf::k_off_single_step);
       if (on_block) on_block(on_block_ctx, arch_.depth, arch_.depth);
       return;
     }
+    if (!all_resident) {
+      if (!stream_ring_) stream_ring_ = std::make_unique<Ring>();
+      stream_ring_->prepare_resources(ring_slots_, false);
+    }
     const GraphKey gkey{
         shape_key,
         weights_hash_,
+        all_resident ? 0 : hash_pieces(ring_pieces_),
         reinterpret_cast<std::uintptr_t>(kf_rgb_u8_dev),
         reinterpret_cast<std::uintptr_t>(x1_cthw_dev),
         reinterpret_cast<std::uintptr_t>(z0_fhwc_dev),
@@ -592,18 +606,19 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
         reinterpret_cast<std::uintptr_t>(context_dev_),
         reinterpret_cast<std::uintptr_t>(rope_dev_),
         reinterpret_cast<std::uintptr_t>(range_dev_),
+        all_resident ? 0 : reinterpret_cast<std::uintptr_t>(ring_arena_.at(0)),
         reinterpret_cast<std::uintptr_t>(scratch_.at(0)),
         scratch_.capacity(),
         stream,
     };
     const model::GraphCaptureResult cap = model::capture_or_replay(graph_cache_, gkey, stream, [&] {
       run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, 0, k_frames, h_in, w_in, h_lat,
-                w_lat, mlp_chunk, true, false, stream, nullptr, nullptr);
+                w_lat, mlp_chunk, all_resident, false, stream, nullptr, nullptr);
     });
     if (cap.status == model::GraphReplay::fallback) {
       if (cap.error) perf::state().note("cuda_graph_error", cap.error);
       run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, 0, k_frames, h_in, w_in, h_lat,
-                w_lat, mlp_chunk, true, false, stream, on_block, on_block_ctx);
+                w_lat, mlp_chunk, all_resident, false, stream, on_block, on_block_ctx);
       return;
     }
     if (on_block) on_block(on_block_ctx, arch_.depth, arch_.depth);

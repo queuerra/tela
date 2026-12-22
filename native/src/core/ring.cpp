@@ -185,38 +185,59 @@ Pinned::~Pinned() noexcept {
   }
 }
 
-Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader)
-    : pieces_(pieces),
-      uploader_(uploader),
-      window_{static_cast<int>(pieces.copies.size()), slots, 0, 0},
-      device_(device),
-      compute_(compute) {
-  if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
-    throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
-  for (const auto& copies : pieces.copies)
-    for (const Copy& copy : copies) {
-      if (copy.file && !uploader_) throw std::invalid_argument("Ring: file-backed copy needs an uploader");
-      if (copy.offset > pieces.slot_bytes || copy.bytes > pieces.slot_bytes - copy.offset)
-        throw std::invalid_argument("Ring: a copy does not fit its slot");
+std::uint64_t hash_pieces(const Pieces& pieces) noexcept {
+  std::uint64_t h = 14695981039346656037ull;
+  auto mix = [&](std::uint64_t v) noexcept { h = (h ^ v) * 1099511628211ull; };
+  mix(static_cast<std::uint64_t>(pieces.slot_bytes));
+  mix(static_cast<std::uint64_t>(pieces.copies.size()));
+  for (const auto& copies : pieces.copies) {
+    mix(static_cast<std::uint64_t>(copies.size()));
+    for (const Copy& c : copies) {
+      mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(c.host)));
+      mix(static_cast<std::uint64_t>(c.offset));
+      mix(static_cast<std::uint64_t>(c.bytes));
+      mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(c.file)));
     }
-  copy_ = gpu::Stream::create(true, true);
-  copied_.reserve(pieces.copies.size());
-  freed_.reserve(pieces.copies.size());
-  for (std::size_t i = 0; i < pieces.copies.size(); ++i) {
-    copied_.push_back(gpu::Event::create());
-    freed_.push_back(gpu::Event::create());
   }
-  const gpu::Event start = gpu::Event::create();
-  start.record(compute_);
-  start.wait_on(copy_);
-  if (uploader_) {
-    CUDA_CHECK(cudaGetDevice(&dev_));
+  return h;
+}
+
+Ring::Ring() noexcept = default;
+
+Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader,
+           std::span<const int> order) {
+  configure_pass(pieces, slots, device, compute, uploader, order);
+}
+
+void Ring::ensure_resources(int slots, bool need_feeder) {
+  int cur_dev = 0;
+  CUDA_CHECK(cudaGetDevice(&cur_dev));
+  if (dev_ >= 0 && dev_ != cur_dev) {
+    if (feeder_) {
+      feeder_->stop();
+      feeder_.reset();
+    }
+    gpu::NothrowDeviceGuard dg(dev_);
+    ready_.clear();
+    join_.reset();
+    copy_.reset();
+    dev_ = -1;
+  }
+  dev_ = cur_dev;
+  if (!copy_) copy_ = gpu::Stream::create(true, true, true);
+  if (!join_) join_ = gpu::Event::create();
+  const std::size_t active = std::size_t(std::max(slots, 1));
+  if (ready_.size() < active) {
+    ready_.reserve(active);
+    while (ready_.size() < active) ready_.push_back(gpu::Event::create());
+  }
+  if (need_feeder && !feeder_) {
     feeder_ = std::make_unique<RingFeeder>(
-        window_.count, window_.slots,
-        [this, dev_set = false](int piece) mutable {
-          if (!dev_set) {
+        0, 1,
+        [this, dev_set = -1](int piece) mutable {
+          if (dev_set != dev_) {
             CUDA_CHECK(cudaSetDevice(dev_));
-            dev_set = true;
+            dev_set = dev_;
           }
           upload_piece(piece);
         },
@@ -224,47 +245,133 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
           gpu::drain_teardown(copy_);
           if (uploader_) uploader_->release_staging();
         });
+  } else if (!need_feeder && feeder_) {
+    feeder_->stop();
+    feeder_.reset();
   }
 }
 
+void Ring::prepare_resources(int slots, bool use_feeder) {
+  if (slots < 1) throw std::invalid_argument("Ring::prepare_resources: slots must be positive");
+  ensure_resources(slots, use_feeder);
+}
+
+void Ring::configure_pass(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute,
+                          PinnedUploader* uploader, std::span<const int> order) {
+  if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0 || device == nullptr)
+    throw std::invalid_argument("Ring: needs slots, pieces, device buffer and a slot size");
+  for (int source : order)
+    if (source < 0 || std::size_t(source) >= pieces.copies.size()) throw std::out_of_range("Ring: invalid piece index");
+  for (const auto& copies : pieces.copies)
+    for (const Copy& copy : copies) {
+      if (copy.file && !uploader) throw std::invalid_argument("Ring: file-backed copy needs an uploader");
+      if (copy.offset > pieces.slot_bytes || copy.bytes > pieces.slot_bytes - copy.offset)
+        throw std::invalid_argument("Ring: a copy does not fit its slot");
+    }
+  if (pass_active_) abort_pass();
+
+  const int count = static_cast<int>(order.empty() ? pieces.copies.size() : order.size());
+  const int active = std::min(count, slots);
+  ensure_resources(active, uploader != nullptr);
+  if (feeder_) feeder_->reset(count, slots);
+
+  pieces_ = &pieces;
+  order_.assign(order.begin(), order.end());
+  uploader_ = uploader;
+  window_ = {count, slots, 0, 0};
+  device_ = device;
+  compute_ = compute;
+  issue_error_ = nullptr;
+  pass_active_ = true;
+
+  fence(0).record(compute_);
+  fence(0).wait_on(copy_);
+}
+
+Ring::PassGuard Ring::begin_pass(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute,
+                                 PinnedUploader* uploader, std::span<const int> order) {
+  configure_pass(pieces, slots, device, compute, uploader, order);
+  return PassGuard(this);
+}
+
+void Ring::finish_pass() {
+  if (!pass_active_) return;
+  pass_active_ = false;
+  if (feeder_) feeder_->pause();
+  if (copy_ && join_ && compute_) {
+    join_.record(copy_);
+    join_.wait_on(compute_);
+  }
+  pieces_ = nullptr;
+  uploader_ = nullptr;
+  device_ = nullptr;
+  compute_ = nullptr;
+  if (issue_error_) std::rethrow_exception(std::exchange(issue_error_, nullptr));
+}
+
+void Ring::abort_pass() noexcept {
+  if (!pass_active_) return;
+  pass_active_ = false;
+  if (feeder_) feeder_->pause();
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  const bool capturing = (compute_ != nullptr && cudaStreamIsCapturing(compute_, &cap_status) == cudaSuccess &&
+                          cap_status != cudaStreamCaptureStatusNone);
+  if (cap_status == cudaStreamCaptureStatusNone) (void)cudaGetLastError();
+  if (!capturing && copy_) {
+    int prev_dev = -1;
+    const bool switched = (dev_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
+    if (switched) (void)cudaSetDevice(dev_);
+    gpu::drain_teardown(copy_);
+    if (uploader_) uploader_->drain();
+    if (switched) (void)cudaSetDevice(prev_dev);
+  }
+  pieces_ = nullptr;
+  uploader_ = nullptr;
+  device_ = nullptr;
+  compute_ = nullptr;
+  issue_error_ = nullptr;
+}
+
 Ring::~Ring() noexcept {
+  abort_pass();
   if (feeder_) {
+    const bool had_work = feeder_->had_activity();
     feeder_->stop();
-    if (feeder_->had_activity()) {
+    if (had_work && copy_) {
       int prev_dev = -1;
-      const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
+      const bool switched = (dev_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
       if (switched) (void)cudaSetDevice(dev_);
       gpu::drain_teardown(copy_);
-      if (uploader_) uploader_->drain();
       if (switched) (void)cudaSetDevice(prev_dev);
     }
   }
 }
 
 void Ring::upload_piece(int piece) {
-  if (piece >= window_.slots) freed_[static_cast<std::size_t>(piece - window_.slots)].wait_on(copy_);
-  std::byte* dst = device_ + static_cast<std::size_t>(window_.slot_of(piece)) * pieces_.slot_bytes;
-  const auto& copies = pieces_.copies[static_cast<std::size_t>(piece)];
+  if (piece >= window_.slots) fence(piece).wait_on(copy_);
+  std::byte* dst = device_ + static_cast<std::size_t>(window_.slot_of(piece)) * pieces_->slot_bytes;
+  const int source = order_.empty() ? piece : order_[static_cast<std::size_t>(piece)];
+  const auto& copies = pieces_->copies[static_cast<std::size_t>(source)];
   if (uploader_ && copies.size() > 1) {
-    std::vector<DevCopy> batch;
-    batch.reserve(copies.size());
+    batch_.clear();
+    batch_.reserve(copies.size());
     for (const Copy& copy : copies) {
       if (copy.file) {
         const auto off = copy.file->offset_of(copy.host, copy.bytes);
         if (!off) throw std::invalid_argument("Ring: source outside mapped file");
-        batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, copy.file, *off}});
+        batch_.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, copy.file, *off}});
       } else {
-        batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, nullptr, 0}});
+        batch_.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, nullptr, 0}});
       }
     }
-    uploader_->upload_batch(batch, copy_);
+    uploader_->upload_batch(batch_, copy_);
   } else {
     for (const Copy& copy : copies) {
       if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
       else CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
     }
   }
-  copied_[static_cast<std::size_t>(piece)].record(copy_);
+  fence(piece).record(copy_);
 }
 
 void Ring::prefetch() {
@@ -294,7 +401,7 @@ const std::byte* Ring::acquire(int piece) {
   if (!feeder_) {
     issue();
     window_.check_acquired(piece);
-    copied_[static_cast<std::size_t>(piece)].wait_on(compute_);
+    fence(piece).wait_on(compute_);
     return slot(piece);
   }
   if (piece >= window_.released + window_.slots) {
@@ -302,13 +409,13 @@ const std::byte* Ring::acquire(int piece) {
                            std::to_string(piece - window_.slots) + " to be released");
   }
   feeder_->wait_issued(piece);
-  copied_[static_cast<std::size_t>(piece)].wait_on(compute_);
+  fence(piece).wait_on(compute_);
   return slot(piece);
 }
 
 void Ring::release(int piece) {
   window_.check_release(piece);
-  freed_[static_cast<std::size_t>(piece)].record(compute_);
+  fence(piece).record(compute_);
   ++window_.released;
   if (!feeder_) {
     issue();
@@ -319,7 +426,7 @@ void Ring::release(int piece) {
 
 void Ring::release_nothrow(int piece) noexcept {
   if (piece != window_.released) return;
-  if (cudaEventRecord(freed_[static_cast<std::size_t>(piece)], compute_) != cudaSuccess) {
+  if (cudaEventRecord(fence(piece), compute_) != cudaSuccess) {
     (void)cudaGetLastError();
     return;
   }

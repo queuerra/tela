@@ -91,6 +91,8 @@ struct WarmShapeKey {
   int heads = 0;
   int ffn_dim = 0;
   int mlp_chunk = 0;
+  int resident_blocks = 0;
+  int ring_slots = 0;
   linear::Format weight_format = linear::Format::int8;
 
   bool operator==(const WarmShapeKey&) const = default;
@@ -99,6 +101,7 @@ struct WarmShapeKey {
 struct GraphKey {
   WarmShapeKey shape{};
   std::uint64_t weights_hash = 0;
+  std::uint64_t ring_pieces_hash = 0;
   std::uintptr_t kf_rgb_ptr = 0;
   std::uintptr_t x1_ptr = 0;
   std::uintptr_t z0_ptr = 0;
@@ -109,6 +112,7 @@ struct GraphKey {
   std::uintptr_t context_ptr = 0;
   std::uintptr_t rope_ptr = 0;
   std::uintptr_t range_ptr = 0;
+  std::uintptr_t ring_arena_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
   cudaStream_t stream = nullptr;
@@ -189,6 +193,7 @@ class RelayDit {
   int ring_slots_ = 0;
   Arena ring_arena_;
   Pieces ring_pieces_;
+  std::unique_ptr<Ring> stream_ring_;
 
   Arena step_arena_;
   __nv_bfloat16* t_sin_dev_ = nullptr;

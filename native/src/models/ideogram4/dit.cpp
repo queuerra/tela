@@ -145,6 +145,7 @@ void Ideogram4Dit::release_scratch() noexcept {
 bool Ideogram4Dit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   release_scratch();
+  stream_ring_.reset();
   ring_arena_.release();
   bool parked = false;
   if (loaded_ && !parked_) {
@@ -158,6 +159,7 @@ bool Ideogram4Dit::free_vram(cudaStream_t stream) {
 void Ideogram4Dit::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
   release_scratch();
+  stream_ring_.reset();
   ring_arena_.release();
   fixed_arena_.release();
   branch_arena_.release();
@@ -596,6 +598,10 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
       run_one_block(i, hbase + blocks_[static_cast<std::size_t>(i)].heap_offset, nb);
     }
   } else {
+    if (!stream_ring_) stream_ring_ = std::make_unique<Ring>();
+    Ring::PassGuard ring_pass = stream_ring_->begin_pass(
+        ring_pieces_, ring_slots_, reinterpret_cast<std::byte*>(ring_arena_.at(0)), c.stream, heap_.stream_uploader());
+    stream_ring_->prefetch();
     const auto* hbase = reinterpret_cast<const std::byte*>(heap_.base());
     for (int i = 0; i < resident_blocks_; ++i) {
       throw_if_cancelled(cancel_flag_);
@@ -604,19 +610,17 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
           (i + 1 < resident_blocks_) ? (hbase + blocks_[static_cast<std::size_t>(i + 1)].heap_offset) : nullptr;
       run_one_block(i, hbase + blocks_[static_cast<std::size_t>(i)].heap_offset, nb);
     }
-    Ring ring(ring_pieces_, ring_slots_, reinterpret_cast<std::byte*>(ring_arena_.at(0)), c.stream,
-              heap_.stream_uploader());
-    ring.prefetch();
     for (int i = resident_blocks_; i < arch_.num_layers; ++i) {
       throw_if_cancelled(cancel_flag_);
       if (on_block) on_block(on_block_ctx, i, arch_.num_layers);
       const int piece = i - resident_blocks_;
-      auto guard = ring.lease(piece);
+      auto guard = stream_ring_->lease(piece);
       auto* blk_dev = const_cast<std::byte*>(guard.ptr);
       const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
       if (!blk.f16_ranges.empty()) quant::cast_f16_ranges(blk.f16_ranges, blk_dev, c.stream);
       run_one_block(i, blk_dev, nullptr);
     }
+    ring_pass.finish();
   }
 
   {
@@ -664,7 +668,11 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   run_body_impl(meas, z_f32_dev, v_bf16_dev, all_resident, nullptr, nullptr);
   ensure_scratch(meas.total_bytes());
 
-  const bool allow_graph = all_resident && graph_mode != plan::CudaGraph::off && stream != nullptr && on_block == nullptr;
+  const bool can_stream_graph = !all_resident && ring_slots_ > 0 && ring_arena_.capacity() > 0 &&
+                                !ring_pieces_.copies.empty() && heap_.host_is_pinned() &&
+                                heap_.stream_uploader() == nullptr;
+  const bool allow_graph =
+      (all_resident || can_stream_graph) && graph_mode != plan::CudaGraph::off && stream != nullptr && on_block == nullptr;
   if (!allow_graph) {
     if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
     else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
@@ -677,20 +685,25 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   const int l_total = cond_l_text_ + cond_l_ref_ + cond_l_img_;
   const WarmShapeKey warm{
       device_, cond_l_text_, cond_l_ref_, cond_l_img_, arch_.num_layers, arch_.emb_dim, arch_.num_heads,
-      arch_.intermediate_size, linear_chunk_rows(format_), format_,
+      arch_.intermediate_size, linear_chunk_rows(format_), resident_blocks_, all_resident ? 0 : ring_slots_, format_,
       kernels::fp8_attn_supported() && (l_total >= 256),
   };
   if (!graph_cache_.is_warmed(warm)) {
-    run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr);
+    run_body(z_f32_dev, v_bf16_dev, all_resident, stream, nullptr, nullptr);
     graph_cache_.mark_warmed(warm);
     if (prepared_steps_ < 2) perf::state().record_graph_off(perf::k_off_single_step);
     return;
   }
 
+  if (!all_resident) {
+    if (!stream_ring_) stream_ring_ = std::make_unique<Ring>();
+    stream_ring_->prepare_resources(ring_slots_, false);
+  }
   const GraphKey key{
       warm,
       weights_hash_,
       lora_generation_,
+      all_resident ? 0 : hash_pieces(ring_pieces_),
       reinterpret_cast<std::uintptr_t>(z_f32_dev),
       reinterpret_cast<std::uintptr_t>(v_bf16_dev),
       reinterpret_cast<std::uintptr_t>(cond_h_dev_),
@@ -698,15 +711,16 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
       reinterpret_cast<std::uintptr_t>(rope_sin_dev_),
       reinterpret_cast<std::uintptr_t>(adaln_slot_dev_),
       reinterpret_cast<std::uintptr_t>(final_silu_slot_dev_),
+      all_resident ? 0 : reinterpret_cast<std::uintptr_t>(ring_arena_.at(0)),
       reinterpret_cast<std::uintptr_t>(scratch_.at(0)),
       scratch_.capacity(),
       stream,
   };
   const model::GraphCaptureResult res = model::capture_or_replay(
-      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr); });
+      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, all_resident, stream, nullptr, nullptr); });
   if (res.status == model::GraphReplay::fallback) {
     if (res.error) perf::state().note("cuda_graph_error", res.error);
-    run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr);
+    run_body(z_f32_dev, v_bf16_dev, all_resident, stream, nullptr, nullptr);
   }
 }
 

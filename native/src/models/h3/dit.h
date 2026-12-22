@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -121,7 +122,40 @@ struct Result {
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
 };
 
-enum class RingMode : std::uint8_t { none, block, linear_2slot };
+enum class RingMode : std::uint8_t { none, block, linear_3slot, linear_2slot };
+
+constexpr bool is_linear_ring(RingMode mode) noexcept {
+  return mode == RingMode::linear_3slot || mode == RingMode::linear_2slot;
+}
+
+constexpr int ring_slots_for(RingMode mode) noexcept {
+  switch (mode) {
+    case RingMode::none: return 0;
+    case RingMode::block: return 2;
+    case RingMode::linear_3slot: return 3;
+    case RingMode::linear_2slot: return 2;
+  }
+  return 0;
+}
+
+struct StreamOrder {
+  static_assert(block_count <= 64);
+  static constexpr int width(RingMode mode) noexcept { return is_linear_ring(mode) ? 4 : 1; }
+
+  std::span<const int> select(int resident, RingMode mode, std::uint64_t skip_mask) & {
+    if (resident < 0 || resident > block_count) throw std::out_of_range("invalid resident block count");
+    const int n = width(mode);
+    std::size_t count = 0;
+    for (int block = resident; block < block_count; ++block) {
+      if ((skip_mask >> block) & 1) continue;
+      for (int j = 0; j < n; ++j) indices[count++] = (block - resident) * n + j;
+    }
+    return {indices.data(), count};
+  }
+
+ private:
+  std::array<int, 4 * block_count> indices;
+};
 
 struct H3Mode {
   int qkv_chunk = 0;
@@ -313,6 +347,7 @@ struct Model {
   std::unique_ptr<liteca::Cache> liteca_cache;
   std::atomic<std::uint64_t> heap_parks{0};
   std::unique_ptr<ControlNet> controlnet;
+  std::unique_ptr<Ring> stream_ring;
 
   Model();
   ~Model();

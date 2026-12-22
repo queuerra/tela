@@ -767,6 +767,7 @@ void Ideogram4Dit::set_resident(int new_resident, cudaStream_t stream, int ring_
   if (!loaded_) return;
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
+  stream_ring_.reset();
   ring_arena_.release();
   ring_pieces_ = {};
   parked_ = true;
