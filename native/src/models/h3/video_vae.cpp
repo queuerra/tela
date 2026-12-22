@@ -1090,6 +1090,12 @@ void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = by
 void Decoder::release_gpu() const noexcept {
   impl_->uploader.release_gpu();
   impl_->pinned_io.reset();
+  if (Pinned* ram = impl_->layers.ram()) ram->unpin();
+}
+
+std::size_t Decoder::pinned_host_bytes() const noexcept {
+  const Pinned* ram = impl_->layers.ram();
+  return (ram && ram->is_pinned()) ? ram->pinned_bytes() : 0;
 }
 
 bool Decoder::is_float_checkpoint(const Safetensors& st) noexcept {
@@ -1176,8 +1182,10 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   const DecodePlan& p = choice.plan;
   const bool resident = choice.resident;
   const std::size_t chunk_u8_bytes = std::size_t(p.still ? 1 : k_chunk_dec) * p.H * p.W * k_rgb_channels;
+  const bool was_pinned = impl_->layers.is_pinned();
   impl_->ensure_gpu_ready(resident, chunk_u8_bytes * 2);
-  Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
+  const bool unpin_layers = !resident && !was_pinned && !can_retain_host_pin();
+  Pinned::UnpinGuard unpin_guard(unpin_layers ? impl_->layers.ram() : nullptr);
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,

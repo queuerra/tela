@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -252,6 +253,21 @@ class Pinned {
 
 inline std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0) {
   return bytes > 0 ? std::make_unique<Pinned>(bytes, headroom_bytes) : nullptr;
+}
+
+inline bool can_retain_host_pin(std::size_t extra_pin_reserve = std::size_t(256) << 20,
+                                std::size_t extra_ram_reserve = std::size_t(512) << 20) noexcept {
+  const os::HostMemInfo mem = os::host_mem_info();
+  if (mem.total_bytes == 0) return false;
+  const std::size_t pinned_now = Pinned::total_pinned_bytes();
+  const std::size_t pin_ceil = os::host_pin_ceiling_bytes(mem, pinned_now);
+  const std::size_t headroom = os::host_pin_headroom_bytes();
+  const std::size_t ram_need =
+      headroom > std::numeric_limits<std::size_t>::max() - extra_ram_reserve
+          ? std::numeric_limits<std::size_t>::max()
+          : headroom + extra_ram_reserve;
+  return pinned_now <= pin_ceil && (pin_ceil - pinned_now) >= extra_pin_reserve &&
+         mem.effective_available_bytes() >= ram_need;
 }
 
 struct Pieces {

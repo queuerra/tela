@@ -88,6 +88,7 @@ class Decoder {
 
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;
+  std::size_t pinned_host_bytes() const noexcept;
   std::size_t scratch_bytes(int t, int h, int w, std::size_t scratch_cap_bytes = 0) const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,

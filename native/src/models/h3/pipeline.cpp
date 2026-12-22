@@ -341,6 +341,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   if (release_va) model.branch_heap.release_va(), model.heap.release_va();
   else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
   model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset();
+  model.refiner_cache = {};
   model.stream_pieces = {}, model.weights.reset(), model.buffers = {}, model.resident_blocks = 0;
 }
 
@@ -351,6 +352,7 @@ std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
 
 void unpin_dit_hosts(model::Model& model) noexcept {
   model.heap.unpin_host(), model.branch_heap.unpin_host();
+  if (model.refiner_pinned) model.refiner_pinned->unpin();
   if (model.controlnet) model.controlnet->heap.unpin_host();
 }
 
@@ -1224,16 +1226,12 @@ class H3Pipeline final : public engine::Pipeline {
                                 k_decode_headroom, "decode_vram");
       }
     }
-    const os::HostMemInfo hmem = os::host_mem_info();
-    const std::size_t pinned_now = Pinned::total_pinned_bytes();
-    const std::size_t pin_ceil = os::host_pin_ceiling_bytes(hmem, pinned_now);
-    const std::size_t vae_pin_need =
-        use_video_vae ? (vae::Decoder::host_bytes(options_.vae_decode_precision) + (std::size_t(256) << 20))
-                      : (std::size_t(256) << 20);
-    const bool keep_dit_pins = !options_.is_oneshot && hmem.total_bytes > 0 &&
-                               pinned_now <= pin_ceil && (pin_ceil - pinned_now) >= vae_pin_need &&
-                               hmem.effective_available_bytes() >=
-                                   vram::sat_add(std::size_t(512) << 20, os::host_pin_headroom_bytes());
+    const std::size_t vae_unpinned =
+        use_video_vae ? vram::sat_sub(vae::Decoder::host_bytes(options_.vae_decode_precision),
+                                      codecs.video_dec_pinned_bytes())
+                      : 0;
+    const std::size_t vae_pin_need = vae_unpinned + (std::size_t(256) << 20);
+    const bool keep_dit_pins = !options_.is_oneshot && can_retain_host_pin(vae_pin_need);
     if (!keep_dit_pins) models::h3::release_dit_host_pins(model_, stream);
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);

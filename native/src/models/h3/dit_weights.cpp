@@ -929,6 +929,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.stream_pieces = {};
   model.heap.reset();
   model.refiner_pinned.reset();
+  model.refiner_cache = {};
   model.vram_budget = w4a4.vram_budget;
   model.weights.reset();
   Weights& w = model.weights;

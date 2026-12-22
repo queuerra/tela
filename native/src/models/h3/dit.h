@@ -325,6 +325,12 @@ struct Progress {
                      int video_t, int video_h, int video_w, double step_ms, cudaStream_t stream) = nullptr;
 };
 
+struct RefinerCacheEntry {
+  std::vector<__nv_bfloat16> states;
+  std::vector<float> dial_shift;
+  std::vector<__nv_bfloat16> output;
+};
+
 struct Model {
   gpu::Profile profile;
   Heap heap;
@@ -342,6 +348,7 @@ struct Model {
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;
+  std::array<RefinerCacheEntry, 2> refiner_cache;
   std::unique_ptr<RefLora> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
   std::unique_ptr<liteca::Cache> liteca_cache;

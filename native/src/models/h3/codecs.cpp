@@ -801,6 +801,11 @@ bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
 
 bool Codecs::has_resident_text() const noexcept { return impl_->has_resident_text(); }
 
+std::size_t Codecs::video_dec_pinned_bytes() const noexcept {
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  return impl_->video_dec ? impl_->video_dec->pinned_host_bytes() : 0;
+}
+
 ResidencyStatus Codecs::residency_status() const noexcept {
   ResidencyStatus st{};
   st.has_aux_stages = true;

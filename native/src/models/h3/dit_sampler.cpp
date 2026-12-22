@@ -1553,19 +1553,71 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   Result result;
   TimerEvents timer;
   {
-    const bool pinned_refiner = model.refiner_pinned != nullptr && !model.refiner_pinned->is_pinned() &&
+    const bool use_cache = model.refiner_pinned != nullptr && model.hessian_capture == nullptr;
+    auto cache_matches = [&](const RefinerCacheEntry& e, std::span<const __nv_bfloat16> states,
+                             std::span<const float> dial, int rows) -> bool {
+      if (!use_cache || e.output.size() != std::size_t(rows) * hidden) return false;
+      if (e.states.size() != states.size() || e.dial_shift.size() != dial.size()) return false;
+      if (!states.empty() && std::memcmp(e.states.data(), states.data(), states.size() * sizeof(__nv_bfloat16)) != 0)
+        return false;
+      if (!dial.empty() && std::memcmp(e.dial_shift.data(), dial.data(), dial.size() * sizeof(float)) != 0)
+        return false;
+      return true;
+    };
+    const std::span<const __nv_bfloat16> cond_states(request.text);
+    const std::span<const float> cond_dial(request.dial_shift);
+    const std::span<const __nv_bfloat16> uncond_states(request.text_uncond);
+    const bool hit_cond = cache_matches(model.refiner_cache[0], cond_states, cond_dial, text);
+    const bool hit_uncond = !has_cfg || cache_matches(model.refiner_cache[1], uncond_states, {}, text_u);
+    const bool need_run = !hit_cond || !hit_uncond;
+    const bool pinned_refiner = need_run && model.refiner_pinned != nullptr && !model.refiner_pinned->is_pinned() &&
                                 model.refiner_pinned->pin(0, model.refiner_pinned->size(), 0, nullptr);
-    Pinned::UnpinGuard refiner_unpin(pinned_refiner ? model.refiner_pinned.get() : nullptr);
-    gpu::StreamSyncGuard refiner_sync(pinned_refiner ? stream : nullptr);
+    const bool unpin_refiner = pinned_refiner && !can_retain_host_pin();
+    Pinned::UnpinGuard refiner_unpin(unpin_refiner ? model.refiner_pinned.get() : nullptr);
+    gpu::StreamSyncGuard refiner_sync(unpin_refiner ? stream : nullptr);
+    std::vector<__nv_bfloat16> staged_cond, staged_uncond;
     result.refiner_ms = timer.elapsed_ms(stream, [&] {
-      run_refiner(model, b.text_states, text, b.text, stream);
+      if (hit_cond) {
+        CUDA_CHECK(cudaMemcpyAsync(b.text, model.refiner_cache[0].output.data(),
+                                   model.refiner_cache[0].output.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice,
+                                   stream));
+      } else {
+        run_refiner(model, b.text_states, text, b.text, stream);
+        if (use_cache) {
+          staged_cond.resize(std::size_t(text) * hidden);
+          CUDA_CHECK(cudaMemcpyAsync(staged_cond.data(), b.text, staged_cond.size() * sizeof(__nv_bfloat16),
+                                     cudaMemcpyDeviceToHost, stream));
+        }
+      }
       if (has_cfg) {
-        if (text_u != text) detail::init_text_tables(model, text_u, stream);
-        CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
-                                   request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-        run_refiner(model, b.text_states, text_u, cfg.text, stream, false);
+        if (hit_uncond) {
+          CUDA_CHECK(cudaMemcpyAsync(cfg.text, model.refiner_cache[1].output.data(),
+                                     model.refiner_cache[1].output.size() * sizeof(__nv_bfloat16),
+                                     cudaMemcpyHostToDevice, stream));
+        } else {
+          if (text_u != text) detail::init_text_tables(model, text_u, stream);
+          CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
+                                     request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice,
+                                     stream));
+          run_refiner(model, b.text_states, text_u, cfg.text, stream, false);
+          if (use_cache) {
+            staged_uncond.resize(std::size_t(text_u) * hidden);
+            CUDA_CHECK(cudaMemcpyAsync(staged_uncond.data(), cfg.text, staged_uncond.size() * sizeof(__nv_bfloat16),
+                                       cudaMemcpyDeviceToHost, stream));
+          }
+        }
       }
     });
+    if (!staged_cond.empty()) {
+      model.refiner_cache[0].states.assign(cond_states.begin(), cond_states.end());
+      model.refiner_cache[0].dial_shift.assign(cond_dial.begin(), cond_dial.end());
+      model.refiner_cache[0].output = std::move(staged_cond);
+    }
+    if (!staged_uncond.empty()) {
+      model.refiner_cache[1].states.assign(uncond_states.begin(), uncond_states.end());
+      model.refiner_cache[1].dial_shift.clear();
+      model.refiner_cache[1].output = std::move(staged_uncond);
+    }
     refiner_sync.dismiss();
   }
 
