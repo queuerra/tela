@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -122,6 +123,25 @@ struct Result {
 };
 
 enum class RingMode : std::uint8_t { none, block, linear_2slot };
+
+struct StreamOrder {
+  static_assert(block_count <= 64);
+  static constexpr int width(RingMode mode) noexcept { return mode == RingMode::linear_2slot ? 4 : 1; }
+
+  std::span<const int> select(int resident, RingMode mode, std::uint64_t skip_mask) & {
+    if (resident < 0 || resident > block_count) throw std::out_of_range("invalid resident block count");
+    const int n = width(mode);
+    std::size_t count = 0;
+    for (int block = resident; block < block_count; ++block) {
+      if ((skip_mask >> block) & 1) continue;
+      for (int j = 0; j < n; ++j) indices[count++] = (block - resident) * n + j;
+    }
+    return {indices.data(), count};
+  }
+
+ private:
+  std::array<int, 4 * block_count> indices;
+};
 
 struct H3Mode {
   int qkv_chunk = 0;

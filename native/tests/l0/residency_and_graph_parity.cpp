@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "models/seedvr2/config.h"
@@ -14,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -131,6 +133,27 @@ void verify_ring_slots1_and_dual_lease_raii(cudaStream_t stream) {
   pieces.slot_bytes = k_slot;
   for (int p = 0; p < k_pieces; ++p)
     pieces.copies.push_back({Copy{host.data() + std::size_t(p) * k_slot, 0, k_slot}});
+
+  for (int slots : {1, 2}) {
+    constexpr std::array<int, 4> order{1, 2, 4, 5};
+    Arena arena;
+    arena.resize(std::size_t(slots) * k_slot);
+    Pinned result(order.size() * k_slot);
+    PinnedUploader uploader;
+    for (bool feeder : {false, true}) {
+      std::memset(result.data(), 0, result.size());
+      Ring ring(pieces, slots, static_cast<std::byte*>(arena.at(0)), stream, feeder ? &uploader : nullptr, order);
+      ring.prefetch();
+      for (std::size_t i = 0; i < order.size(); ++i) {
+        auto g = ring.lease(int(i));
+        CUDA_CHECK(cudaMemcpyAsync(result.data() + i * k_slot, g.ptr, k_slot, cudaMemcpyDeviceToHost, stream));
+      }
+      gpu::sync_download(stream);
+      for (std::size_t i = 0; i < order.size(); ++i)
+        require(std::memcmp(result.data() + i * k_slot, host.data() + std::size_t(order[i]) * k_slot, k_slot) == 0,
+                "filtered ring overwrote an outstanding slot or loaded the wrong source");
+    }
+  }
 
   Pinned check_a(k_slot), check_b(k_slot);
 

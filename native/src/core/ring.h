@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -45,7 +46,7 @@ struct RingWindow {
   bool can_issue() const noexcept { return issued < count && issued < released + slots; }
   int next_issue() noexcept { return issued++; }
   void check_acquire_range(int piece) const {
-    if (piece < 0 || piece >= count)
+    if (piece < released || piece >= count)
       throw std::out_of_range("Ring::acquire: no piece " + std::to_string(piece));
   }
   void check_acquired(int piece) const {
@@ -303,7 +304,9 @@ class Ring {
     Guard g1_, g0_;
   };
 
-  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
+  // Empty order: original layout. The feeder borrows both views until teardown.
+  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr,
+       std::span<const int> order = {});
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
   Ring& operator=(const Ring&) = delete;
@@ -320,15 +323,18 @@ class Ring {
 
  private:
   const Pieces& pieces_;
+  std::span<const int> order_;
   PinnedUploader* uploader_;
   RingWindow window_;
   std::byte* device_;
   cudaStream_t compute_;
-  std::vector<gpu::Event> copied_, freed_;
+  // Each stream enqueues its wait before the other can re-record the slot fence.
+  std::vector<gpu::Event> ready_;
   gpu::Stream copy_;
   std::exception_ptr issue_error_;
   int dev_ = 0;
   std::unique_ptr<RingFeeder> feeder_;
+  const gpu::Event& fence(int piece) const noexcept { return ready_[std::size_t(window_.slot_of(piece))]; }
   void upload_piece(int piece);
   void issue();
 };

@@ -456,37 +456,34 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     throw std::logic_error("evaluate: SLG layer skipping cannot be combined with ControlNet");
   // Avoid aliasing race: controlnet::begin writes b.video_rows, which aliases b.stream_ring.
   if (control) controlnet::begin(model, request, layout, stream);
+  StreamOrder order;
   std::optional<Ring> ring;
   const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
-  const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
+  const int pieces_per_block = StreamOrder::width(b.ring_mode);
   if (model.resident_blocks < block_count) {
     const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks) * pieces_per_block;
     if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
-    PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
-    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
-    ring->prefetch();
+    std::span<const int> selected;
+    if (skip_block_mask) selected = order.select(model.resident_blocks, b.ring_mode, skip_block_mask);
+    if (!skip_block_mask || !selected.empty()) {
+      PinnedUploader* ring_up = model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
+      ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up, selected);
+      ring->prefetch();
+    }
   }
+  int next_piece = 0;
   gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
     const bool skip_blk = block < 64 && ((skip_block_mask >> block) & 1ULL) != 0;
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-    if (skip_blk) {
-      if (block >= model.resident_blocks) {
-        if (linear_2slot) {
-          const int p_base = (block - model.resident_blocks) * 4;
-          for (int k = 0; k < 4; ++k) (void)ring->lease(p_base + k);
-        } else {
-          (void)ring->lease(block - model.resident_blocks);
-        }
-      }
-    } else if (block < model.resident_blocks) {
+    if (!skip_blk && block < model.resident_blocks) {
       run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
-    } else if (linear_2slot) {
-      const int p_base = (block - model.resident_blocks) * 4;
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
-    } else {
-      auto guard = ring->lease(block - model.resident_blocks);
+    } else if (!skip_blk && linear_2slot) {
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, next_piece, liteca);
+      next_piece += pieces_per_block;
+    } else if (!skip_blk) {
+      auto guard = ring->lease(next_piece++);
       Block local =
           rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
       if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
