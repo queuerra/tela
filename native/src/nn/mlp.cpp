@@ -256,7 +256,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                 fc2.in_features(), fc2_ws.data, c.stream, &fc2.w);
     }
 
-    detail::finish_linear_out(fc2, c, out_mode, fc2_in, fc2_plain, fc2_in_kind, fc2_br_ws, y_out,
+    const Linear eff_fc2 = hooks.prepare_fc2 ? hooks.prepare_fc2(hooks.prepare_fc2_ctx) : fc2;
+    detail::finish_linear_out(eff_fc2, c, out_mode, fc2_in, fc2_plain, fc2_in_kind, fc2_br_ws, y_out,
                               h_mut, gate_out, fc2_y_tmp, fuse_fc2_gate,
                               chunk_post_fc2 ? hooks.post_fc2 : nullptr, hooks.post_ctx,
                               hooks.post_begin, hooks.post_end, local, chunk_r0, n);

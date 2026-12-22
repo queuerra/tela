@@ -370,7 +370,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
 
 void run_full_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                    const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
-                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
+                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac,
+                   Ring::Guard* qkv_guard = nullptr) {
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
@@ -384,6 +385,7 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
   }
+  if (qkv_guard) qkv_guard->release();
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
@@ -1058,7 +1060,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     if (b.qkv_chunk > 0 && fused_quant)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
-      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, linear_ring ? &g0 : nullptr);
   }
   g0.release();
 
@@ -1094,8 +1096,54 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   ref_post.norm = &norm2;
 
   {
+    const bool mlp_single_chunk =
+        (n <= mlp_rows && n <= b.swiglu_chunk) ||
+        (blk_fmt == linear::Format::int8 && n <= b.swiglu_chunk && block_in.branch[2].empty() &&
+         !(ref_active && ref_blk.fc1.out_rows > 0));
+    const bool split_mlp_ring =
+        linear_ring != nullptr && mlp_single_chunk &&
+        (blk_fmt == linear::Format::int8 || blk_fmt == linear::Format::bf16);
+
     Ring::DualGuard g23;
-    if (linear_ring) {
+    Ring::Guard g2, g3;
+    struct SplitFc2Ctx {
+      Ring* ring;
+      int piece;
+      Ring::Guard* g2;
+      Ring::Guard* g3;
+      Model* model;
+      Block* block;
+      const Block* block_in;
+      int block_idx;
+      linear::Format fmt;
+      linear::Path path;
+    } split_ctx{linear_ring, linear_p_base + 3, &g2, &g3, &model, &block, &block_in, at.block, blk_fmt, blk_path};
+
+    auto acquire_fc2 = +[](void* raw) -> nn::Linear {
+      auto* c = static_cast<SplitFc2Ctx*>(raw);
+      c->g2->release();
+      *c->g3 = c->ring->lease(c->piece);
+      c->model->branch_rebase_buf.clear();
+      const Weights& mw = c->model->weights;
+      const BlockSpan& sp = mw.block_span[c->block_idx];
+      c->block->fc2 = rebase_linear(c->block_in->fc2,
+                                    c->model->heap.base_address() + mw.block_offset[c->block_idx] + sp.linear_offset[3],
+                                    std::uintptr_t(c->g3->ptr));
+      if (c->model->buffers.branch_streamed && sp.branch_bytes[3] > 0) {
+        const std::size_t br_off = round_up(sp.linear_bytes[3], std::size_t(256));
+        c->block->branch[3] = rebase_branch_span(
+            c->block_in->branch[3],
+            c->model->branch_heap.base_address() + mw.branch_block_offset[c->block_idx] + sp.branch_offset[3],
+            std::uintptr_t(c->g3->ptr) + br_off, c->model->branch_rebase_buf);
+      }
+      return make_linear(c->block->fc2, c->fmt, c->path, c->block->branch[3]);
+    };
+
+    if (split_mlp_ring) {
+      g2 = linear_ring->lease(linear_p_base + 2);
+      model.branch_rebase_buf.clear();
+      bind_slot(2, block.fc1, block_in.fc1, g2.ptr, 0);
+    } else if (linear_ring) {
       g23 = linear_ring->lease_pair(linear_p_base + 2, linear_p_base + 3);
       model.branch_rebase_buf.clear();
       bind_slot(2, block.fc1, block_in.fc1, g23.first, 0);
@@ -1106,7 +1154,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && ref_blk.fc1.out_rows > 0) ? &post_ref_fc1 : nullptr,
                                  .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
-                                 .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
+                                 .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
+                                 .prepare_fc2 = split_mlp_ring ? acquire_fc2 : nullptr,
+                                 .prepare_fc2_ctx = split_mlp_ring ? &split_ctx : nullptr};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) {
@@ -1119,6 +1169,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
         nn::add_gated(mc, mlp_gate, y_t);
       }
     }
+    g3.release();
+    g2.release();
     g23.release();
   }
   if (ref_active) model.ref_lora->release(at.block, stream);

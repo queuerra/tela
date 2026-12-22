@@ -12,6 +12,8 @@ namespace tela::nn {
 
 enum class Activation : std::uint8_t { swiglu, gelu_tanh, gelu_exact, silu };
 
+using PrepareFc2Fn = Linear (*)(void* ctx);
+
 struct MlpHooks {
   int tap_fc1_slot = 0;
   PostChunkFn post_fc1_pre_act = nullptr;
@@ -20,6 +22,8 @@ struct MlpHooks {
   int post_begin = 0;
   int post_end = 0;
   bool post_fc1_needs_input = false;
+  PrepareFc2Fn prepare_fc2 = nullptr;
+  void* prepare_fc2_ctx = nullptr;
 };
 
 struct Mlp {
