@@ -446,7 +446,23 @@ struct Codecs::Impl {
     return audio_vae::HostModel::load(paths.audio_vae, audio_vae::Math::tf32);
   }
 
+  bool can_keep_decoders() const noexcept {
+    if (is_oneshot.load(std::memory_order_acquire)) return false;
+    if (can_keep_resident()) return true;
+    const os::HostMemInfo mem = os::host_mem_info();
+    if (mem.total_bytes == 0) return false;
+    const std::size_t min_free = std::max(os::host_reserve_bytes(mem.total_bytes), std::size_t(2) << 30);
+    return mem.effective_available_bytes() >= min_free;
+  }
+
   text_encoder::Encoder& ensure_text() {
+    if (!can_keep_resident()) {
+      cancel_and_drain();
+      std::lock_guard<std::mutex> lock(state_mu);
+      video_dec.reset();
+      image_dec.reset();
+      audio_dec.reset();
+    }
     return ensure_slot(text, [&] {
       return open_text(vram_budget.load(std::memory_order_acquire), peer_host_need.load(std::memory_order_acquire),
                        can_preload());
@@ -876,7 +892,7 @@ void Codecs::finish_encode() {
 
 void Codecs::finish_decode() {
   impl_->cancel_and_drain();
-  const bool keep = impl_->can_keep_resident();
+  const bool keep = impl_->can_keep_decoders();
   const bool tight_host =
       keep && os::plan_host_tier(std::size_t(512) << 20, std::size_t(512) << 20,
                                  vram::probe_host_budget(impl_->device)) != os::HostTier::host_pinned;
@@ -1387,7 +1403,8 @@ void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, c
 }
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
-                                         AudioWindow audio_window, bool lock_video) const {
+                                         AudioWindow audio_window, bool lock_video,
+                                         std::size_t vram_cap_bytes) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   impl_->release_video_enc_gpu();
@@ -1405,7 +1422,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                                                     impl_->vram_budget.load(std::memory_order_acquire));
     } else {
       need = vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
-                                         impl_->vram_budget.load(std::memory_order_acquire));
+                                         impl_->vram_budget.load(std::memory_order_acquire), vram_cap_bytes);
     }
   }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)
@@ -1415,7 +1432,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const tela_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
-                       AudioWindow audio_window, bool lock_video) const {
+                       AudioWindow audio_window, bool lock_video, std::size_t vram_cap_bytes) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   impl_->release_video_enc_gpu();
@@ -1450,7 +1467,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     const char* prec = vae_dec_label(impl_->paths.vae_decode_precision);
     out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
     log("decode", "video_vae: " + out.vae_label);
-    ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
+    ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w, vram_cap_bytes));
     out.frame_count = vae::Decoder::output_frames(request.video_t);
     out.width = request.video_w * 16;
     out.height = request.video_h * 16;

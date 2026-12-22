@@ -1186,16 +1186,33 @@ class H3Pipeline final : public engine::Pipeline {
                                  engine::RenderResult& out) {
     engine::Codecs& codecs = ensure_codecs();
     ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
-    const std::size_t decode_scratch =
+    constexpr std::size_t k_decode_headroom = std::size_t(256) << 20;
+    const bool use_video_vae = dit_res.dwd_frames.empty() && !s.eff_pack.is_lock_video;
+    std::size_t decode_vram_cap = 0;
+    std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
                                           s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (options_.is_oneshot) model_.liteca_cache.reset();
+    const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
+    const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
+    if (!options_.is_oneshot && use_video_vae && decode_scratch > model_.arena.capacity() &&
+        mapped + decode_scratch + k_decode_headroom > budget) {
+      const std::size_t no_evict_cap =
+          std::max(model_.arena.capacity(), vram::sat_sub(budget, mapped + k_decode_headroom));
+      if (no_evict_cap > 0) {
+        const std::size_t capped_scratch = codecs.decode_scratch_bytes(
+            s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t, s.eff_pack.audio_mode,
+            s.eff_pack.audio_window, s.eff_pack.is_lock_video, no_evict_cap);
+        if (capped_scratch < decode_scratch) {
+          decode_scratch = capped_scratch;
+          decode_vram_cap = no_evict_cap;
+        }
+      }
+    }
     if (decode_scratch > model_.arena.capacity()) {
-      const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
-      const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
-      if (options_.is_oneshot && mapped + decode_scratch + (std::size_t(256) << 20) > budget) {
+      if (options_.is_oneshot && mapped + decode_scratch + k_decode_headroom > budget) {
         if (stream) gpu::sync_setup(stream);
         model_.graph_cache.reset();
         plan::release_caches(model_.plan);
@@ -1204,10 +1221,20 @@ class H3Pipeline final : public engine::Pipeline {
         is_ready_ = false;
       } else {
         models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, decode_scratch,
-                                std::size_t(256) << 20, "decode_vram");
+                                k_decode_headroom, "decode_vram");
       }
     }
-    models::h3::release_dit_host_pins(model_, stream);
+    const os::HostMemInfo hmem = os::host_mem_info();
+    const std::size_t pinned_now = Pinned::total_pinned_bytes();
+    const std::size_t pin_ceil = os::host_pin_ceiling_bytes(hmem, pinned_now);
+    const std::size_t vae_pin_need =
+        use_video_vae ? (vae::Decoder::host_bytes(options_.vae_decode_precision) + (std::size_t(256) << 20))
+                      : (std::size_t(256) << 20);
+    const bool keep_dit_pins = !options_.is_oneshot && hmem.total_bytes > 0 &&
+                               pinned_now <= pin_ceil && (pin_ceil - pinned_now) >= vae_pin_need &&
+                               hmem.effective_available_bytes() >=
+                                   vram::sat_add(std::size_t(512) << 20, os::host_pin_headroom_bytes());
+    if (!keep_dit_pins) models::h3::release_dit_host_pins(model_, stream);
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
       s.relay.emit(TELA_STAGE_DECODE_START);
@@ -1217,7 +1244,7 @@ class H3Pipeline final : public engine::Pipeline {
     {
       perf::Range nvtx_vae("vae_decode");
       decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
-                              s.eff_pack.audio_window, s.eff_pack.is_lock_video);
+                              s.eff_pack.audio_window, s.eff_pack.is_lock_video, decode_vram_cap);
     }
     s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
     if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);

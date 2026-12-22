@@ -1117,14 +1117,16 @@ std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(precision), k_dec_layers);
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision,
-                              usable_decode_budget(vram_budget), false)
+std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget,
+                                   std::size_t scratch_cap_bytes) {
+  std::size_t limit = usable_decode_budget(vram_budget);
+  if (scratch_cap_bytes > 0) limit = std::min(limit, scratch_cap_bytes);
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision, limit, false)
       .bytes;
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
-  return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes);
+std::size_t Decoder::scratch_bytes(int t, int h, int w, std::size_t scratch_cap_bytes) const {
+  return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes, scratch_cap_bytes);
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
